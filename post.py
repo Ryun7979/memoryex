@@ -19,6 +19,7 @@ from datetime import datetime, timezone, timedelta
 
 import collect
 import coverage
+import inbox
 import notify
 
 # ── 設定 ────────────────────────────────────────────────
@@ -46,6 +47,8 @@ GIST_TOKEN            = os.environ.get("GIST_TOKEN", "")
 GHEALTH_CLIENT_ID     = os.environ.get("GHEALTH_CLIENT_ID", GCAL_CLIENT_ID)
 GHEALTH_CLIENT_SECRET = os.environ.get("GHEALTH_CLIENT_SECRET", GCAL_CLIENT_SECRET)
 GHEALTH_REFRESH_TOKEN = os.environ.get("GHEALTH_REFRESH_TOKEN", "")
+# Telegram を経由しない記事ソースの投入口（inbox/YYYY-MM-DD.json）
+INBOX_DIR             = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inbox")
 # ────────────────────────────────────────────────────────
 
 
@@ -780,7 +783,10 @@ def get_today_messages():
     ) - timedelta(hours=1)
     cutoff_ts = int(cutoff.timestamp())
 
-    stored = _load_collected_messages(target_date)
+    collected = _load_collected_messages(target_date)
+    # inbox のメモも同じ cutoff で絞り込むため、先に ts 昇順でマージしておく
+    inbox_messages = inbox.load_messages(INBOX_DIR)
+    stored = inbox.merge(collected, inbox_messages)
     target = [m for m in stored if m.get("ts", 0) >= cutoff_ts]
 
     messages: list[str] = []
@@ -811,7 +817,7 @@ def get_today_messages():
         d = m.get("date", "不明")
         diag_dates[d] = diag_dates.get(d, 0) + 1
     date_summary = ", ".join(f"{d}: {n}件" for d, n in sorted(diag_dates.items())) or "なし"
-    print(f"  [診断] 保存済みメモ: {len(stored)} 件 / 対象日: {target_date}")
+    print(f"  [診断] 保存済みメモ: {len(stored)} 件（うち inbox {len(inbox_messages)} 件）/ 対象日: {target_date}")
     print(f"  [診断] 取得範囲: {cutoff.strftime('%m/%d %H:%M')} 以降 → {len(target)} 件")
     print(f"  [診断] 日付別の内訳: {date_summary}")
 
