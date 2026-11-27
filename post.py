@@ -577,6 +577,99 @@ def _rollup_point_value(pt: dict):
     return None
 
 
+def _parse_rfc3339(s: str) -> datetime:
+    """RFC 3339 のタイムスタンプ（Z 付き・小数秒 0〜9 桁）を aware datetime にする。"""
+    s = s.strip().replace("Z", "+00:00").replace("z", "+00:00")
+    m = re.match(r"^(.*T\d{2}:\d{2}:\d{2})(\.\d+)?(.*)$", s)
+    if m and m.group(2):
+        # Python の fromisoformat が扱えるよう小数秒を 6 桁に揃える
+        s = m.group(1) + m.group(2)[:7].ljust(7, "0") + m.group(3)
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _parse_duration_seconds(s) -> float | None:
+    """protobuf Duration 文字列（例: "1800s", "3.5s"）を秒数にする。"""
+    if not isinstance(s, str) or not s.endswith("s"):
+        return None
+    try:
+        return float(s[:-1])
+    except ValueError:
+        return None
+
+
+def _exercise_end_date(interval: dict):
+    """運動セッションの終了日（ローカル日付）を返す。判定できなければ None。"""
+    d = (interval.get("civilEndTime") or {}).get("date") or {}
+    if d.get("year") and d.get("month") and d.get("day"):
+        return datetime(d["year"], d["month"], d["day"]).date()
+    end_time = interval.get("endTime")
+    if not end_time:
+        return None
+    end = _parse_rfc3339(end_time)
+    offset = _parse_duration_seconds(interval.get("endUtcOffset"))
+    if offset is not None:
+        return (end + timedelta(seconds=offset)).date()
+    return end.astimezone(JST).date()
+
+
+def _fetch_exercises(auth_header: dict, target_date) -> list[str]:
+    """target_date（JST）中に終了した運動セッションを「種類（N分）」のリストで返す。"""
+    prev_date = target_date - timedelta(days=1)
+    next_date = target_date + timedelta(days=1)
+    ex_filter = (
+        f'exercise.interval.civil_start_time >= "{prev_date.isoformat()}"'
+        f' AND exercise.interval.civil_start_time < "{next_date.isoformat()}"'
+    )
+    points: list[dict] = []
+    page_token = ""
+    for _ in range(5):  # exercise は 1 ページ最大 25 件。念のため上限を設ける
+        params = {"filter": ex_filter, "pageSize": 25}
+        if page_token:
+            params["pageToken"] = page_token
+        req = urllib.request.Request(
+            "https://health.googleapis.com/v4/users/me/dataTypes/exercise/dataPoints?"
+            + urllib.parse.urlencode(params),
+            headers=auth_header,
+        )
+        with urllib.request.urlopen(req, timeout=10) as res:
+            data = json.loads(res.read())
+        if DEBUG:
+            print(f"  [DEBUG] 運動レスポンス: {json.dumps(data, ensure_ascii=False)[:300]}")
+        points.extend(data.get("dataPoints", []))
+        page_token = data.get("nextPageToken") or ""
+        if not page_token:
+            break
+
+    exercises: list[str] = []
+    # レスポンスは開始時刻の降順なので、時系列（昇順）に並べ直す
+    for pt in reversed(points):
+        ex = pt.get("exercise", {})
+        interval = ex.get("interval", {})
+        try:
+            if _exercise_end_date(interval) != target_date:
+                continue
+        except Exception:
+            continue
+        ex_type = str(ex.get("displayName") or "").strip()
+        if not ex_type:
+            ex_type = str(ex.get("exerciseType") or "運動").replace("_", " ").title()
+        mins = None
+        secs = _parse_duration_seconds(ex.get("activeDuration"))
+        if secs is None:
+            try:
+                secs = (_parse_rfc3339(interval["endTime"])
+                        - _parse_rfc3339(interval["startTime"])).total_seconds()
+            except Exception:
+                secs = None
+        if secs is not None:
+            mins = int(secs / 60)
+        exercises.append(f"{ex_type}（{mins}分）" if mins else ex_type)
+    return exercises
+
+
 def get_health_data(client_id: str, client_secret: str, refresh_token: str, target_date=None) -> dict:
     """Google Health API v4 から健康データ（歩数・睡眠時間）を取得する。
     Fitbit Air のデータは Google Health アプリ経由で同期される。
@@ -656,35 +749,12 @@ def get_health_data(client_id: str, client_secret: str, refresh_token: str, targ
             print(f"  [WARN] Google Health {data_type} 取得失敗: {_format_http_error(e)}")
 
     # ── 運動セッション（Fitbit が自動検出したウォーキング等）──
-    ex_next = target_date + timedelta(days=1)
-    ex_filter = (
-        f'exercise.interval.civil_end_time >= "{target_date.isoformat()}"'
-        f' AND exercise.interval.civil_end_time < "{ex_next.isoformat()}"'
-    )
+    # exercise 型の filter で使えるのは interval.civil_start_time だけ
+    # （civil_end_time は sleep 専用で、exercise に使うと INVALID_DATA_POINT_FILTER の 400 になる）。
+    # 前日開始〜当日終了のセッションも拾うため開始日で前日〜当日を取得し、
+    # 終了日（ローカル日付）が対象日のものだけを Python 側で残す。
     try:
-        req = urllib.request.Request(
-            "https://health.googleapis.com/v4/users/me/dataTypes/exercise/dataPoints?"
-            + urllib.parse.urlencode({"filter": ex_filter}),
-            headers=auth_header,
-        )
-        with urllib.request.urlopen(req, timeout=10) as res:
-            data = json.loads(res.read())
-        if DEBUG:
-            print(f"  [DEBUG] 運動レスポンス: {json.dumps(data, ensure_ascii=False)[:300]}")
-        exercises: list[str] = []
-        for pt in data.get("dataPoints", []):
-            ex = pt.get("exercise", {})
-            ex_type = str(ex.get("exerciseType") or ex.get("activityType") or "運動")
-            ex_type = ex_type.replace("_", " ").title()
-            mins = None
-            try:
-                interval = ex.get("interval", {})
-                s = datetime.fromisoformat(interval["startTime"].replace("Z", "+00:00"))
-                e2 = datetime.fromisoformat(interval["endTime"].replace("Z", "+00:00"))
-                mins = int((e2 - s).total_seconds() / 60)
-            except Exception:
-                pass
-            exercises.append(f"{ex_type}（{mins}分）" if mins else ex_type)
+        exercises = _fetch_exercises(auth_header, target_date)
         if exercises:
             result["exercises"] = exercises
     except Exception as e:
