@@ -2,9 +2,16 @@ name: Daily Blog Post
 
 on:
   schedule:
-    - cron: "0 14 * * *"    # 23:00 JST
+    # 日付が変わった後に前日分を投稿する（00:17 JST）。
+    # 毎時0分は GitHub 側の混雑で大幅に遅延しやすいため端数の分にしている
+    - cron: "17 15 * * *"
   workflow_dispatch:        # GitHub UI から手動実行も可能
     inputs:
+      target_date:
+        description: "記事の対象日（YYYY-MM-DD）。空なら自動（18時より前は前日、以降は当日）"
+        required: false
+        default: ""
+        type: string
       test_mode:
         description: "TEST_MODE: Telegram/Gemini をスキップして固定文字列で投稿"
         required: false
@@ -46,6 +53,7 @@ jobs:
           JUGEM_PASS:       ${{ secrets.JUGEM_PASS }}
           TEST_MODE:        ${{ inputs.test_mode || 'false' }}
           DEBUG_MODE:       ${{ inputs.debug_mode || 'false' }}
+          TARGET_DATE:      ${{ inputs.target_date || '' }}
           PYTHONUNBUFFERED: "1"
           WEATHER_LOCATION: ${{ vars.WEATHER_LOCATION }}
           GITHUB_USERNAME:  ${{ github.repository_owner }}

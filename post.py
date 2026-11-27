@@ -48,26 +48,66 @@ GHEALTH_CLIENT_ID     = os.environ.get("GHEALTH_CLIENT_ID", GCAL_CLIENT_ID)
 GHEALTH_CLIENT_SECRET = os.environ.get("GHEALTH_CLIENT_SECRET", GCAL_CLIENT_SECRET)
 GHEALTH_REFRESH_TOKEN = os.environ.get("GHEALTH_REFRESH_TOKEN", "")
 # Telegram を経由しない記事ソースの投入口（inbox/YYYY-MM-DD.json）
+RETRY_WINDOW          = timedelta(minutes=170)
 INBOX_DIR             = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inbox")
 # ────────────────────────────────────────────────────────
 
 
-def get_weather(location: str) -> str:
-    """wttr.in から今日の天気を取得する（APIキー不要）。"""
+_WMO_WEATHER = {
+    0: "快晴", 1: "晴れ", 2: "晴れ時々曇り", 3: "曇り",
+    45: "霧", 48: "霧",
+    51: "霧雨", 53: "霧雨", 55: "霧雨", 56: "着氷性の霧雨", 57: "着氷性の霧雨",
+    61: "小雨", 63: "雨", 65: "大雨", 66: "着氷性の雨", 67: "着氷性の雨",
+    71: "小雪", 73: "雪", 75: "大雪", 77: "霧雪",
+    80: "にわか雨", 81: "にわか雨", 82: "激しいにわか雨",
+    85: "にわか雪", 86: "激しいにわか雪",
+    95: "雷雨", 96: "雹を伴う雷雨", 99: "雹を伴う雷雨",
+}
+
+
+def _get_json(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "memoryex/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as res:
+        return json.loads(res.read())
+
+
+def get_weather(location: str, target_date=None) -> str:
+    """Open-Meteo から対象日（JST）の天気の日別まとめを取得する（APIキー不要）。
+
+    投稿は対象日が終わった後に行うため、「現在の天気」ではなく対象日の実績を使う。
+    """
     if not location:
         return ""
-    url = f"https://wttr.in/{urllib.parse.quote(location)}?format=j1"
+    if target_date is None:
+        target_date = datetime.now(JST).date()
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "curl/7.68.0"})
-        with urllib.request.urlopen(req, timeout=10) as res:
-            data = json.loads(res.read())
-        c = data["current_condition"][0]
-        desc = c["weatherDesc"][0]["value"]
-        temp = c["temp_C"]
-        feels = c["FeelsLikeC"]
-        return f"{location}: {desc}, {temp}℃（体感 {feels}℃）"
+        geo = _get_json(
+            "https://geocoding-api.open-meteo.com/v1/search?"
+            + urllib.parse.urlencode({"name": location, "count": 1})
+        )
+        place = (geo.get("results") or [None])[0]
+        if not place:
+            print(f"  [WARN] 天気: 地点「{location}」が見つかりません")
+            return ""
+        day = target_date.isoformat()
+        data = _get_json(
+            "https://api.open-meteo.com/v1/forecast?"
+            + urllib.parse.urlencode({
+                "latitude": place["latitude"],
+                "longitude": place["longitude"],
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min",
+                "timezone": "Asia/Tokyo",
+                "start_date": day,
+                "end_date": day,
+            })
+        )
+        daily = data["daily"]
+        desc = _WMO_WEATHER.get(daily["weather_code"][0], "不明")
+        t_max = round(daily["temperature_2m_max"][0])
+        t_min = round(daily["temperature_2m_min"][0])
+        return f"{location}: {desc}、最高 {t_max}℃／最低 {t_min}℃"
     except Exception as e:
-        print(f"  [WARN] 天気取得失敗: {e}")
+        print(f"  [WARN] 天気取得失敗: {_format_http_error(e)}")
         return ""
 
 
@@ -420,8 +460,11 @@ def reverse_geocode(lat: float, lon: float) -> str:
         return ""
 
 
-def get_news_headlines(count: int = 5) -> list[dict]:
-    """Yahoo!ニュース RSS から上位 n 件のヘッドラインを取得する。"""
+def get_news_headlines(count: int = 5, target_date=None) -> list[dict]:
+    """Yahoo!ニュース RSS から上位 n 件のヘッドラインを取得する。
+
+    target_date を渡すと、配信日（JST）がその日のものに限る。
+    """
     url = "https://news.yahoo.co.jp/rss/topics/top-picks.xml"
     try:
         req = urllib.request.Request(
@@ -438,6 +481,13 @@ def get_news_headlines(count: int = 5) -> list[dict]:
             desc  = (item.findtext("description") or "").strip()
             # description に HTML タグが含まれる場合は除去
             desc  = re.sub(r"<[^>]+>", "", desc).strip()
+            if target_date is not None:
+                try:
+                    pub = email.utils.parsedate_to_datetime(item.findtext("pubDate") or "")
+                    if pub.astimezone(JST).date() != target_date:
+                        continue
+                except (TypeError, ValueError):
+                    continue
             if title and link:
                 items.append({"title": title, "url": link, "description": desc})
             if len(items) >= count:
@@ -752,42 +802,39 @@ def _load_collected_messages(target_date) -> list[dict]:
     return collect.extract_messages(updates, TELEGRAM_CHAT_ID)
 
 
-def get_today_messages():
-    """収集済みメモから対象日のメモ・URL・位置情報・映画を取り出す。"""
-    now_jst = datetime.now(JST)
-    # 深夜0〜6時に実行された場合は前日のメッセージを対象にする
-    if now_jst.hour < 6:
-        target_date = (now_jst - timedelta(days=1)).date()
-        print(f"  （深夜実行のため前日 {target_date} のメッセージを取得）")
-    else:
-        target_date = now_jst.date()
-        # GitHub Actions のスケジュール遅延で深夜帯(0〜6時)を過ぎてから起動することがある。
-        # その場合、素朴に「今日」扱いにすると前日分の記事が未投稿のまま置き去りになる
-        # （前日分のメモも取得ウィンドウの外に出て記事から抜け落ちる）ため、
-        # ブログの直近記事を確認し、前日分が投稿されていなければそちらを優先する
-        prev_date = target_date - timedelta(days=1)
-        try:
-            recent_posts = _fetch_blog_posts(prev_date - timedelta(days=1), target_date)
-            posted_dates = {p["date"] for p in recent_posts}
-            if prev_date.isoformat() not in posted_dates:
-                target_date = prev_date
-                print(f"  （前日 {target_date} が未投稿のためそちらを優先して取得）")
-        except Exception as e:
-            print(f"  [WARN] 前日投稿有無の確認に失敗: {e}")
+TARGET_DAY_SWITCH_HOUR = 18
 
-    # 取得ウィンドウの下限は「対象日の前日 23:00」。
-    # 投稿は 23:00 起動のため、対象日ちょうどで区切ると前日 23:00〜24:00 に
-    # 送ったメモがどの実行でも拾われず永久に消える。
-    cutoff = datetime(
-        target_date.year, target_date.month, target_date.day, tzinfo=JST
-    ) - timedelta(hours=1)
+
+def resolve_target_date(now_jst, override: str = ""):
+    """記事の対象日を決める。
+
+    定期実行は日付が変わった後に起動して前日分を書く。GitHub 側の遅延で昼頃まで
+    ずれ込むことがあるため、18:00 より前の起動は前日分とみなす。
+    override（YYYY-MM-DD）が指定されていればそれを優先する（手動での取り直し用）。
+    """
+    if override:
+        return datetime.strptime(override, "%Y-%m-%d").date()
+    if now_jst.hour < TARGET_DAY_SWITCH_HOUR:
+        return (now_jst - timedelta(days=1)).date()
+    return now_jst.date()
+
+
+def get_today_messages(target_date=None):
+    """収集済みメモから対象日のメモ・URL・位置情報・映画を取り出す。"""
+    if target_date is None:
+        target_date = resolve_target_date(datetime.now(JST))
+
+    # 取得ウィンドウは対象日の 0:00〜24:00（JST）。投稿は対象日が終わってから行うため、
+    # 暦日どおりに区切れば出来事の日付と記事の日付が一致し、取りこぼしも出ない。
+    cutoff = datetime(target_date.year, target_date.month, target_date.day, tzinfo=JST)
     cutoff_ts = int(cutoff.timestamp())
+    upper_ts = int((cutoff + timedelta(days=1)).timestamp())
 
     collected = _load_collected_messages(target_date)
-    # inbox のメモも同じ cutoff で絞り込むため、先に ts 昇順でマージしておく
+    # inbox のメモも同じ取得ウィンドウで絞り込むため、先に ts 昇順でマージしておく
     inbox_messages = inbox.load_messages(INBOX_DIR)
     stored = inbox.merge(collected, inbox_messages)
-    target = [m for m in stored if m.get("ts", 0) >= cutoff_ts]
+    target = [m for m in stored if cutoff_ts <= m.get("ts", 0) < upper_ts]
 
     messages: list[str] = []
     url_pattern = re.compile(r"https?://\S+")
@@ -818,7 +865,7 @@ def get_today_messages():
         diag_dates[d] = diag_dates.get(d, 0) + 1
     date_summary = ", ".join(f"{d}: {n}件" for d, n in sorted(diag_dates.items())) or "なし"
     print(f"  [診断] 保存済みメモ: {len(stored)} 件（うち inbox {len(inbox_messages)} 件）/ 対象日: {target_date}")
-    print(f"  [診断] 取得範囲: {cutoff.strftime('%m/%d %H:%M')} 以降 → {len(target)} 件")
+    print(f"  [診断] 取得範囲: {cutoff.strftime('%m/%d %H:%M')} 〜 {(cutoff + timedelta(days=1)).strftime('%m/%d %H:%M')} → {len(target)} 件")
     print(f"  [診断] 日付別の内訳: {date_summary}")
 
     # URL のタイトル・概要を取得（最大5件）
@@ -1267,8 +1314,36 @@ def _decode_jugem_response(raw: bytes, content_type: str) -> str:
 
 
 
-def post_to_jugem(title: str, body: str) -> str:
-    """JUGEM ブログ管理画面フォームで記事を投稿する。"""
+_DATE_FIELD_PATTERNS = (
+    ("year",   re.compile(r"year", re.IGNORECASE)),
+    ("month",  re.compile(r"month|(^|_)mon($|_)", re.IGNORECASE)),
+    ("day",    re.compile(r"(^|_)day($|_)", re.IGNORECASE)),
+    ("hour",   re.compile(r"hour", re.IGNORECASE)),
+    ("minute", re.compile(r"minute|(^|_)min($|_)", re.IGNORECASE)),
+)
+
+
+def find_date_fields(field_names: list[str]) -> dict[str, str]:
+    """投稿フォームの項目名から日時指定用の年・月・日・時・分の項目を探す。
+
+    年・月・日のいずれかが見つからなければ空 dict（日時指定は使わない）。
+    """
+    found: dict[str, str] = {}
+    for key, pat in _DATE_FIELD_PATTERNS:
+        for name in field_names:
+            if name not in found.values() and pat.search(name):
+                found[key] = name
+                break
+    if not all(k in found for k in ("year", "month", "day")):
+        return {}
+    return found
+
+
+def post_to_jugem(title: str, body: str, post_at=None) -> str:
+    """JUGEM ブログ管理画面フォームで記事を投稿する。
+
+    post_at（JST の datetime）を渡すと、記事の投稿日時をその日時に指定する。
+    """
     opener, manage_base = jugem_login()
     print(f"  → ログイン成功: {manage_base}")
 
@@ -1381,6 +1456,22 @@ def post_to_jugem(title: str, body: str) -> str:
         print(f"  [DEBUG] hidden: {hidden}")
         print(f"  [DEBUG] selects: {selects}")
 
+    # 投稿日時の指定欄（値は出さず項目名のみログに残す）
+    field_names = list(dict.fromkeys(re.findall(
+        r'<(?:input|select)\b[^>]*\bname=["\']([^"\']+)["\']', entry_html, re.IGNORECASE)))
+    date_params: dict[str, str] = {}
+    if post_at is not None:
+        date_fields = find_date_fields(field_names)
+        if date_fields:
+            values = {"year": str(post_at.year), "month": f"{post_at.month:02d}",
+                      "day": f"{post_at.day:02d}", "hour": f"{post_at.hour:02d}",
+                      "minute": f"{post_at.minute:02d}"}
+            date_params = {name: values[key] for key, name in date_fields.items()}
+            print(f"  → 投稿日時を {post_at.strftime('%Y-%m-%d %H:%M')} に指定（項目: {date_fields}）")
+        else:
+            print("  [WARN] 投稿フォームに日時指定欄が見つからないため、現在時刻で投稿します")
+            print(f"  [WARN] フォームの項目名: {field_names}")
+
     # POST 前のフォーム HTML に含まれる eid を記録（比較用）
     pre_eids = set(re.findall(r'eid=(\d+)', entry_html))
 
@@ -1396,7 +1487,8 @@ def post_to_jugem(title: str, body: str) -> str:
         "description": body,
         "sequel":      "",
         "state":       "1",   # 1=公開, 0=下書き（JUGEM の実際の仕様に合わせる）
-        "set_date":    "0",
+        "set_date":    "1" if date_params else "0",
+        **date_params,
         "action":      "insert",
     }
     done_html, done_final = do_post(
@@ -1460,6 +1552,31 @@ def notify_telegram(title: str, body: str, blog_url: str) -> None:
         print(f"  [WARN] Telegram 通知エラー: {e}")
 
 
+def blog_post_datetime(target_date, now=None):
+    """ブログ上の投稿日時。対象日の 23:59 とし、未来日時（予約投稿扱い）にはしない。"""
+    now = (now or datetime.now(JST)).replace(second=0, microsecond=0)
+    end_of_day = datetime(target_date.year, target_date.month, target_date.day, 23, 59, tzinfo=JST)
+    return min(now, end_of_day)
+
+
+def check_posted_date(title: str, target_date) -> None:
+    """投稿された記事の日付が対象日になっているかを RSS で確かめ、ずれていれば警告する。"""
+    try:
+        posts = _fetch_blog_posts(target_date, datetime.now(JST).date())
+    except Exception as e:
+        print(f"  [WARN] 投稿日の確認に失敗: {e}")
+        return
+    dates = [p["date"] for p in posts if p["title"] == title]
+    if not dates:
+        print("  [WARN] RSS に投稿した記事がまだ見つからないため、投稿日を確認できませんでした")
+    elif target_date.isoformat() not in dates:
+        msg = f"記事「{title}」の日付が対象日 {target_date} ではなく {dates[0]} になっています"
+        print(f"  [WARN] {msg}")
+        notify_telegram_error(msg)
+    else:
+        print(f"  → 記事の日付が対象日 {target_date} であることを確認")
+
+
 def main():
     print(f"=== 実行開始: {datetime.now(JST).strftime('%Y-%m-%d %H:%M JST')} ===", flush=True)
 
@@ -1478,12 +1595,15 @@ def main():
         print("✅  Telegram 通知完了")
         return
 
-    # ── 通常モード: 02:00 JST までリトライループ ──
+    # ── 通常モード: 起動から RETRY_WINDOW の間リトライ ──
     now = datetime.now(JST)
-    today_2am = datetime(now.year, now.month, now.day, 2, 0, 0, tzinfo=JST)
-    # 23:00 JST 起動なので締切は翌日 02:00（当日 02:00 はすでに過去）
-    deadline = today_2am if now < today_2am else today_2am + timedelta(days=1)
+    # ワークフローの timeout-minutes（200分）より短くし、強制終了される前に
+    # 自分で失敗を確定させて Telegram へエラー通知を送れるようにする
+    deadline = now + RETRY_WINDOW
     print(f"  投稿締切: {deadline.strftime('%Y-%m-%d %H:%M JST')}", flush=True)
+    # リトライ中に 18:00 をまたいでも対象日が変わらないよう、起動時に一度だけ決める
+    run_target_date = resolve_target_date(now, os.environ.get("TARGET_DATE", "").strip())
+    print(f"  記事の対象日: {run_target_date}", flush=True)
 
     last_error: str = ""
     attempt = 0
@@ -1491,7 +1611,7 @@ def main():
         now = datetime.now(JST)
         if now >= deadline:
             raise RuntimeError(
-                f"02:00 JST までに投稿できませんでした（{attempt} 回試行）。"
+                f"{deadline.strftime('%H:%M JST')} までに投稿できませんでした（{attempt} 回試行）。"
                 + (f" 最後のエラー: {last_error}" if last_error else "")
             )
 
@@ -1501,7 +1621,7 @@ def main():
         try:
             # 1. Telegram からメモ取得
             print("📨 Telegram からメッセージを取得中...")
-            messages, url_summaries, location_names, movie_infos, target_date = get_today_messages()
+            messages, url_summaries, location_names, movie_infos, target_date = get_today_messages(run_target_date)
 
             if messages:
                 print(f"✅  {len(messages)} 件取得:")
@@ -1518,7 +1638,7 @@ def main():
 
             # 2. 補足情報を収集
             print("\n🌤️  補足情報を収集中...")
-            weather = get_weather(WEATHER_LOCATION)
+            weather = get_weather(WEATHER_LOCATION, target_date)
             if weather:
                 print(f"   天気: {weather}")
             github_activity = get_github_activity(GITHUB_USERNAME, GH_API_TOKEN, target_date)
@@ -1545,7 +1665,7 @@ def main():
             news_headlines: list[dict] = []
             if not messages:
                 print("📰 Yahoo!ニュース取得中...")
-                news_headlines = get_news_headlines(5)
+                news_headlines = get_news_headlines(5, target_date)
                 print(f"   ニュース: {len(news_headlines)} 件取得")
 
             # 健康データ（Google Fit / Fitbit Air）
@@ -1621,10 +1741,11 @@ def main():
 
             # 4. JUGEM に投稿
             print("\n📝 JUGEM に投稿中...")
-            post_id = post_to_jugem(title, body)
+            post_id = post_to_jugem(title, body, post_at=blog_post_datetime(target_date))
             blog_url = f"{BLOG_BASE_URL}/?eid={post_id}"
             print(f"✅  投稿完了！ post_id = {post_id}")
             print(f"   URL: {blog_url}")
+            check_posted_date(title, target_date)
 
             # 5. Telegram に通知
             print("\n📨 Telegram に通知中...")

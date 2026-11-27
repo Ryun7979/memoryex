@@ -217,13 +217,17 @@ class GetTodayMessagesWithInboxTest(InboxDirTestCase):
         self.assertEqual(locations, ["35.0,135.0"])
         self.assertEqual(movies, [{"title": "ショーシャンクの空に"}])
 
-    def test_cutoffより前のinboxメモは対象外(self):
+    def test_対象日の0時から24時のinboxメモだけが対象(self):
         self.write("2026-11-18.json", [
             {"date": "2026-11-18", "text": "前日の昼（対象外）"},
-            {"ts": ts_of(2026, 11, 18, 23, 30), "text": "前日23時台（対象）"},
+            {"ts": ts_of(2026, 11, 18, 23, 30), "text": "前日23時台（対象外）"},
+        ])
+        self.write("2026-11-19.json", [
+            {"ts": ts_of(2026, 11, 19, 0, 0), "text": "当日0時（対象）"},
+            {"ts": ts_of(2026, 11, 19, 23, 59), "text": "当日23時台（対象）"},
         ])
         messages, *_ = self.run_get_today([])
-        self.assertEqual(messages, ["前日23時台（対象）"])
+        self.assertEqual(messages, ["当日0時（対象）", "当日23時台（対象）"])
 
     def test_inboxが無ければ従来通り(self):
         missing = os.path.join(self.dir, "missing")
@@ -235,6 +239,68 @@ class GetTodayMessagesWithInboxTest(InboxDirTestCase):
         first = self.run_get_today(self.TELEGRAM)
         second = self.run_get_today(self.TELEGRAM)
         self.assertEqual(first, second)
+
+    def test_翌日に遅れて起動しても前日分を対象にし翌日のメモは混ぜない(self):
+        late = [*self.TELEGRAM,
+                {"update_id": 4, "message_id": 4, "ts": ts_of(2026, 11, 20, 8),
+                 "date": "2026-11-20", "text": "翌朝のメモ（対象外）"}]
+        _FixedDatetime.fixed_now = datetime(2026, 11, 20, 13, 0, tzinfo=JST)
+        try:
+            messages, *_, target_date = self.run_get_today(late)
+        finally:
+            _FixedDatetime.fixed_now = datetime(2026, 11, 19, 23, 0, tzinfo=JST)
+        self.assertEqual(target_date, date(2026, 11, 19))
+        self.assertEqual(messages, ["TG 朝", "TG 夕方"])
+
+
+class ResolveTargetDateTest(unittest.TestCase):
+    def test_夜の起動は当日(self):
+        self.assertEqual(post.resolve_target_date(datetime(2026, 11, 27, 23, 0, tzinfo=JST)),
+                         date(2026, 11, 27))
+
+    def test_翌朝や昼に遅れた起動は前日(self):
+        for h in (0, 7, 13, 17):
+            self.assertEqual(post.resolve_target_date(datetime(2026, 11, 28, h, 0, tzinfo=JST)),
+                             date(2026, 11, 27))
+
+    def test_18時以降は当日(self):
+        self.assertEqual(post.resolve_target_date(datetime(2026, 11, 28, 18, 0, tzinfo=JST)),
+                         date(2026, 11, 28))
+
+    def test_指定があればそれを優先(self):
+        self.assertEqual(
+            post.resolve_target_date(datetime(2026, 11, 28, 1, 0, tzinfo=JST), "2026-11-20"),
+            date(2026, 11, 20))
+
+
+class BlogPostDatetimeTest(unittest.TestCase):
+    def test_対象日が終わった後なら対象日の23時59分(self):
+        got = post.blog_post_datetime(date(2026, 11, 27), datetime(2026, 11, 28, 9, 30, 12, tzinfo=JST))
+        self.assertEqual(got, datetime(2026, 11, 27, 23, 59, tzinfo=JST))
+
+    def test_対象日中なら現在時刻で未来日時にしない(self):
+        got = post.blog_post_datetime(date(2026, 11, 27), datetime(2026, 11, 27, 20, 5, 40, tzinfo=JST))
+        self.assertEqual(got, datetime(2026, 11, 27, 20, 5, tzinfo=JST))
+
+
+class FindDateFieldsTest(unittest.TestCase):
+    def test_年月日時分を見つける(self):
+        names = ["csrf_token", "title", "description", "year", "month", "day", "hour", "minute", "state"]
+        self.assertEqual(post.find_date_fields(names), {
+            "year": "year", "month": "month", "day": "day", "hour": "hour", "minute": "minute"})
+
+    def test_接頭辞付きの項目名にも対応(self):
+        names = ["entry_year", "entry_mon", "entry_day", "entry_hour", "entry_min"]
+        self.assertEqual(post.find_date_fields(names), {
+            "year": "entry_year", "month": "entry_mon", "day": "entry_day",
+            "hour": "entry_hour", "minute": "entry_min"})
+
+    def test_無関係な項目に誤反応しない(self):
+        names = ["admin_id", "mode", "comment", "today_flag", "category_id"]
+        self.assertEqual(post.find_date_fields(names), {})
+
+    def test_年月日が揃わなければ使わない(self):
+        self.assertEqual(post.find_date_fields(["year", "month", "hour"]), {})
 
 
 if __name__ == "__main__":
