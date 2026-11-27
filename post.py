@@ -65,10 +65,23 @@ _WMO_WEATHER = {
 }
 
 
-def _get_json(url: str):
+def _get_json(url: str, timeout: float = 15, attempts: int = 3):
+    """GET して JSON を返す。タイムアウト・接続エラー・5xx は少し待って再試行する。"""
     req = urllib.request.Request(url, headers={"User-Agent": "memoryex/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as res:
-        return json.loads(res.read())
+    for i in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                return json.loads(res.read())
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or i == attempts - 1:
+                raise
+            reason = _format_http_error(e)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if i == attempts - 1:
+                raise
+            reason = _format_http_error(e)
+        print(f"  [WARN] {urllib.parse.urlparse(url).netloc} 取得失敗（{i + 1}回目）: {reason} → 再試行")
+        time.sleep(2 * (i + 1))
 
 
 def get_weather(location: str, target_date=None) -> str:
@@ -506,7 +519,9 @@ def _format_http_error(e: Exception) -> str:
             return f"{e.code} {e.reason}: {body}"
         except Exception:
             return f"{e.code} {e.reason}"
-    return str(e)
+    # TimeoutError() など str() が空になる例外でも原因が分かるよう、型名を必ず付ける
+    msg = str(e)
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
 
 
 def _civil_datetime(d, hours=0, minutes=0, seconds=0) -> dict:
