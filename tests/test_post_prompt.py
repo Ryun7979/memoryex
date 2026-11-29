@@ -28,21 +28,6 @@ import coverage
 import post
 
 
-class _FixedDate:
-    """Windows には strftime の %-m / %-d が無いため、Linux 互換の挙動をする
-    最小限の日付ラッパー。post.py 自体は変更しない。"""
-
-    def __init__(self, real: dt.date):
-        self._real = real
-
-    def weekday(self):
-        return self._real.weekday()
-
-    def strftime(self, fmt):
-        fmt = fmt.replace("%-m", str(self._real.month)).replace("%-d", str(self._real.day))
-        return self._real.strftime(fmt)
-
-
 def _fake_call_gemini(prompt, effort="low"):
     """Gemini を呼ばず、JSON パースが通る最小限のダミー応答を返す。"""
     return '{"title": "t", "body": "<p>b</p>", "coverage": {}}'
@@ -93,7 +78,7 @@ class FormatWithGeminiIdConsistencyTest(unittest.TestCase):
                 movie_infos=self.MOVIE_INFOS,
                 news_headlines=[],
                 health_data=self.HEALTH_DATA,
-                target_date=_FixedDate(dt.date(2026, 8, 25)),
+                target_date=dt.date(2026, 8, 25),
             )
         self.assertIn("prompt", captured, "_call_gemini が呼ばれていない")
         return captured["prompt"]
@@ -187,7 +172,7 @@ class RelativeTimeExpressionRuleTest(unittest.TestCase):
         with patch.object(post, "_call_gemini", fake_call_gemini):
             post.format_with_gemini(
                 ["昨日は久しぶりに走った", "明日は病院"],
-                target_date=_FixedDate(dt.date(2026, 8, 25)),
+                target_date=dt.date(2026, 8, 25),
             )
         self.assertIn("prompt", captured, "_call_gemini が呼ばれていない")
         return captured["prompt"]

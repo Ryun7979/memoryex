@@ -342,7 +342,8 @@ class SetDateTest(unittest.TestCase):
             res.__enter__.return_value.headers.get.return_value = "text/html; charset=utf-8"
         opener = mock.MagicMock()
         opener.open.side_effect = [form_res, done_res]
-        with mock.patch.object(post, "jugem_login", return_value=(opener, "https://x.jugem.cc/manage/")):
+        with mock.patch.object(post, "jugem_login", return_value=(opener, "https://x.jugem.cc/manage/")), \
+             mock.patch.object(post, "_fetch_rss_eids", return_value=set()):
             post.post_to_jugem("t", "b", post_at=datetime(2026, 11, 28, 23, 59, tzinfo=JST))
         sent = dict(post.urllib.parse.parse_qsl(opener.open.call_args_list[1].args[0].data.decode()))
         self.assertEqual(sent["set_date"], "0")

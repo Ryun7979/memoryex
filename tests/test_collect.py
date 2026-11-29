@@ -113,7 +113,7 @@ class MergeMessagesTest(unittest.TestCase):
             self._item(1, 1, "4日前", d="2026-08-21", ts=ts_of(2026, 8, 21)),
             self._item(2, 2, "2日前", d="2026-08-23", ts=ts_of(2026, 8, 23)),
         ]
-        got = collect.merge_messages(existing, [], date(2026, 8, 25))
+        got = collect.merge_messages(existing, [], date(2026, 8, 25), keep_days=3)
         self.assertEqual([m["text"] for m in got], ["2日前"])
 
     def test_時刻の昇順で並べる(self):

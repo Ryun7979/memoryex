@@ -70,7 +70,11 @@ def next_offset(updates: list, current: int) -> int:
     return max(ids) + 1 if ids else current
 
 
-def merge_messages(existing: list, new: list, today, keep_days: int = 3) -> list:
+# Gist にメモを残す日数。投稿が数日続けて失敗しても target_date 指定で書き直せるよう長めに取る
+KEEP_DAYS = 14
+
+
+def merge_messages(existing: list, new: list, today, keep_days: int = KEEP_DAYS) -> list:
     """既存と新規をマージする。
 
     同じ message_id は update_id が大きい方（編集後）を残し、

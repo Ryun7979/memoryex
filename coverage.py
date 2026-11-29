@@ -5,6 +5,7 @@ Gemini には「各項目に対応する本文の抜粋」を返させ、その�
 外部ライブラリ不要（標準ライブラリのみ）。
 """
 
+import html
 import re
 
 # 抜粋がこれより短いと偶然一致してしまうため未反映として扱う
@@ -22,7 +23,7 @@ def _normalize(text: str) -> str:
 
 def strip_html(body: str) -> str:
     """HTML タグを除去し、空白を取り除いた平文を返す。"""
-    return _normalize(re.sub(r"<[^>]+>", " ", body))
+    return _normalize(html.unescape(re.sub(r"<[^>]+>", " ", body)))
 
 
 def _health_labels(health_data: dict) -> list:
@@ -81,7 +82,8 @@ def find_missing(items: dict, body: str, coverage_map) -> list:
         if not isinstance(excerpt, str):
             missing.append(label)
             continue
-        norm = _normalize(excerpt)
+        # 本文と同じく、抜粋側のタグと文字実体参照（&amp; など）も外してから比べる
+        norm = strip_html(excerpt)
         if len(norm) < MIN_EXCERPT_LEN or norm not in plain:
             missing.append(label)
     return missing

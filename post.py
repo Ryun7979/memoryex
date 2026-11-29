@@ -53,6 +53,13 @@ INBOX_DIR             = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # ────────────────────────────────────────────────────────
 
 
+class FatalError(RuntimeError):
+    """待って再試行しても回復しない（または再試行すると二重投稿になり得る）失敗。"""
+
+
+# Gemini の呼び出しを打ち切る時刻。main() が起動時に設定する
+_gemini_deadline = None
+
 _WMO_WEATHER = {
     0: "快晴", 1: "晴れ", 2: "晴れ時々曇り", 3: "曇り",
     45: "霧", 48: "霧",
@@ -239,7 +246,8 @@ def get_github_activity(username: str, token: str = "", target_date=None) -> lis
         elif etype == "PullRequestEvent":
             pr = payload.get("pull_request", {})
             action = payload.get("action", "")
-            title = pr.get("title", "")
+            # Events API の payload には title が含まれないことがある
+            title = pr.get("title") or f"#{pr.get('number') or payload.get('number', '')}"
             key = f"pr:{repo}:{title}:{action}"
             if key not in seen:
                 activities.append(f"{repo} の PR 「{title}」を {action}")
@@ -257,7 +265,9 @@ def get_github_activity(username: str, token: str = "", target_date=None) -> lis
             ref = payload.get("ref", "")
             key = f"create:{repo}:{ref}"
             if key not in seen:
-                activities.append(f"{repo} に {ref_type} 「{ref}」を作成")
+                # リポジトリ自体の作成では ref が null になる
+                activities.append(f"{repo} に {ref_type} 「{ref}」を作成" if ref
+                                  else f"リポジトリ {repo} を作成")
                 seen.add(key)
 
     return activities
@@ -370,26 +380,32 @@ def fetch_url_summary(url: str) -> dict:
                 return {"url": url, "title": "", "description": ""}
             raw = res.read(50000)  # 最大 50KB だけ読む
         # エンコーディング判定
-        charset = "utf-8"
+        charset = ""
         for part in content_type.split(";"):
             if "charset=" in part:
                 charset = part.split("=")[-1].strip()
                 break
-        html = raw.decode(charset, errors="replace")
+        if not charset:
+            m = re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', raw, re.IGNORECASE)
+            charset = m.group(1).decode("ascii", "ignore") if m else "utf-8"
+        try:
+            page = raw.decode(charset, errors="replace")
+        except LookupError:
+            page = raw.decode("utf-8", errors="replace")
         # title
-        m = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-        title = re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+        m = re.search(r"<title[^>]*>(.*?)</title>", page, re.IGNORECASE | re.DOTALL)
+        title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip() if m else ""
         # meta description
         m = re.search(
             r'<meta[^>]+name=["\']description["\'][^>]+content=["\'](.*?)["\']',
-            html, re.IGNORECASE,
+            page, re.IGNORECASE,
         )
         if not m:
             m = re.search(
                 r'<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']description["\']',
-                html, re.IGNORECASE,
+                page, re.IGNORECASE,
             )
-        description = re.sub(r"\s+", " ", m.group(1)).strip()[:200] if m else ""
+        description = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()[:200] if m else ""
         return {"url": url, "title": title, "description": description}
     except Exception as e:
         if DEBUG:
@@ -583,6 +599,11 @@ def _rollup_point_date(pt: dict) -> str:
 
 def _rollup_point_value(pt: dict):
     """rollup ポイントからデータ値（数値）を取り出す。"""
+    # アクティブ時間だけは強度別の配列で返るので合計する
+    levels = (pt.get("activeMinutes") or {}).get("activeMinutesRollupByActivityLevel")
+    if isinstance(levels, list):
+        values = [_first_number(lv.get("activeMinutesSum")) for lv in levels]
+        return sum(v for v in values if v is not None)
     for k, v in pt.items():
         if k in ("civilStartTime", "civilEndTime"):
             continue
@@ -756,8 +777,8 @@ def get_health_data(client_id: str, client_secret: str, refresh_token: str, targ
             if total <= 0:
                 continue
             if key == "distance_km":
-                # 単位の揺れ対策: 20万超ならミリメートル、それ以外はメートルとみなす
-                result[key] = round(total / 1_000_000, 1) if total > 200_000 else round(total / 1_000, 1)
+                # 単位は常にミリメートル（DistanceRollupValue.millimetersSum）
+                result[key] = round(total / 1_000_000, 1)
             else:
                 result[key] = int(total)
         except Exception as e:
@@ -842,6 +863,15 @@ def _fetch_blog_posts(start_date, end_date) -> list[dict]:
     return posts
 
 
+def _fetch_rss_eids() -> set[str]:
+    """JUGEM の RSS に載っている記事の eid を返す。失敗時は例外を送出する。"""
+    req = urllib.request.Request(f"{BLOG_BASE_URL}/?mode=rss", headers={"User-Agent": "memoryex/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as res:
+        root = ET.fromstring(res.read())
+    links = [item.findtext("{*}link") or "" for item in root.findall(".//{*}item")]
+    return {m.group(1) for m in (re.search(r"[?&]eid=(\d+)", u) for u in links) if m}
+
+
 def get_week_posts(start_date, end_date) -> list[dict]:
     """JUGEM の RSS から指定期間の記事一覧を取得する（週間ダイジェスト用）。"""
     try:
@@ -861,7 +891,8 @@ def _load_collected_messages(target_date) -> list[dict]:
         try:
             state = collect.collect_once(
                 TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, GIST_ID, GIST_TOKEN,
-                today=target_date,
+                # today は古いメモを捨てる基準日。未来の対象日を渡すと全メモが消えてしまう
+                today=min(target_date, datetime.now(JST).date()),
             )
             return state["messages"]
         except Exception as e:
@@ -905,6 +936,11 @@ def resolve_target_date(now_jst, override: str = ""):
     return now_jst.date()
 
 
+# 「映画 ○○」「映画○○」を拾う。「映画館」「映画を」「映画鑑賞」は題名ではない
+_MOVIE_TITLE_RE = r"映画(?!館|を|鑑賞)[　 :：、,]?\s*(.+)"
+_MOVIE_PATTERN = re.compile("^" + _MOVIE_TITLE_RE, re.MULTILINE)
+
+
 def get_today_messages(target_date=None):
     """収集済みメモから対象日のメモ・URL・位置情報・映画を取り出す。"""
     if target_date is None:
@@ -923,8 +959,7 @@ def get_today_messages(target_date=None):
     target = [m for m in stored if cutoff_ts <= m.get("ts", 0) < upper_ts]
 
     messages: list[str] = []
-    url_pattern = re.compile(r"https?://\S+")
-    movie_pattern = re.compile(r"^映画[　 :：、,]?\s*(.+)", re.MULTILINE)
+    url_pattern = re.compile(r"https?://[!-~]+")  # 続く日本語を巻き込まないよう ASCII のみ
     found_urls: list[str] = []
     found_locations: list[dict] = []
     found_movies: list[str] = []
@@ -934,9 +969,13 @@ def get_today_messages(target_date=None):
         if text:
             messages.append(text)
             for u in url_pattern.findall(text):
+                # 括弧で囲まれた URL や文末の句読点を URL に含めない
+                u = u.rstrip(".,;:!?\"'>")
+                if u.endswith(")") and "(" not in u:
+                    u = u.rstrip(")")
                 if u not in found_urls:
                     found_urls.append(u)
-            for m in movie_pattern.findall(text):
+            for m in _MOVIE_PATTERN.findall(text):
                 t = m.strip()
                 if t and t not in found_movies:
                     found_movies.append(t)
@@ -1036,7 +1075,8 @@ def _urlopen_with_deadline(req, deadline_sec: int):
 def _call_gemini(prompt: str, effort: str = "high") -> str:
     """Gemini API を呼び出して生成テキストを返す（モデルフォールバック付き）。"""
     last_error = None
-    data = None
+    text = None
+    permanent = True  # 全モデルが「待っても直らない」エラーだったか
     for model in GEMINI_MODELS:
         payload = json.dumps({
             "contents": [{"parts": [{"text": prompt}]}],
@@ -1059,12 +1099,24 @@ def _call_gemini(prompt: str, effort: str = "high") -> str:
         )
         print(f"  Gemini モデル: {model}")
         for attempt in range(5):
+            if _gemini_deadline and datetime.now(JST) >= _gemini_deadline:
+                raise FatalError(f"Gemini の応答待ちで制限時間を超えました。最後のエラー: {last_error}")
             try:
                 raw = _urlopen_with_deadline(req, deadline_sec=60)
                 data = json.loads(raw)
+                cand = (data.get("candidates") or [{}])[0]
+                parts = (cand.get("content") or {}).get("parts") or []
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought")) or None
+                if text is None:
+                    reason = cand.get("finishReason") or data.get("promptFeedback")
+                    last_error = RuntimeError(f"Gemini の応答が空でした（{reason}）")
+                    permanent = False
                 break
             except urllib.error.HTTPError as e:
-                err_body = e.read().decode()
+                err_body = e.read().decode(errors="replace")
+                # 400/401/402/403/404 は設定・課金・モデル名の問題で、待っても回復しない
+                if e.code not in (400, 401, 402, 403, 404):
+                    permanent = False
                 if e.code == 429:
                     # 日次クォータ超過: リトライしても解決しないので即フォールバック
                     print(f"  Gemini 429 クォータ超過。次のモデルへフォールバック...")
@@ -1078,6 +1130,7 @@ def _call_gemini(prompt: str, effort: str = "high") -> str:
                 last_error = RuntimeError(f"Gemini API エラー {e.code}: {err_body}")
                 break
             except (TimeoutError, urllib.error.URLError, ConnectionError) as e:
+                permanent = False
                 if attempt < 4:
                     wait = 30 * (attempt + 1)  # 30, 60, 90, 120 秒
                     print(f"  Gemini 応答なし/通信エラー ({e})。{wait}秒待機後リトライ ({attempt+1}/4)...")
@@ -1085,13 +1138,15 @@ def _call_gemini(prompt: str, effort: str = "high") -> str:
                     continue
                 last_error = RuntimeError(f"Gemini API 呼び出し失敗: {e}")
                 break
-        if data is not None:
+        if text is not None:
             break
         print(f"  {model} が利用不可。次のモデルへフォールバック...")
-    if data is None:
+    if text is None:
+        if permanent:
+            raise FatalError(f"Gemini が全モデルで利用できません（API キー・課金残高・モデル名を確認）: {last_error}")
         raise last_error
 
-    return _strip_code_fences(data["candidates"][0]["content"]["parts"][0]["text"])
+    return _strip_code_fences(text)
 
 
 def format_with_gemini(
@@ -1111,7 +1166,7 @@ def format_with_gemini(
     """Gemini API でメモをブログ記事に整形する。"""
     if target_date is None:
         target_date = datetime.now(JST).date()
-    today_str = target_date.strftime("%Y年%-m月%-d日")
+    today_str = f"{target_date.year}年{target_date.month}月{target_date.day}日"
     has_memo = bool(messages)
 
     # 追加情報セクションを構築
@@ -1308,12 +1363,23 @@ def format_with_gemini(
 {memo_section}
 {extra_sections}"""
 
-    raw_text = _call_gemini(prompt)
-
-    try:
-        return json.loads(raw_text)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"Gemini レスポンスの JSON パース失敗: {e}\n{raw_text}")
+    # 形式が崩れた応答は作り直せば直ることが多いので、30分待たずにその場で再生成する
+    # （Actions のログは公開されるため、応答の本文はエラーに含めない）
+    reason = ""
+    for i in range(3):
+        raw_text = _call_gemini(prompt)
+        try:
+            article = json.loads(raw_text, strict=False)  # 文字列中の生の改行を許す
+        except json.JSONDecodeError as e:
+            reason = f"JSON として不正（{e.msg}、{len(raw_text)} 文字）"
+        else:
+            if (isinstance(article, dict)
+                    and all(isinstance(article.get(k), str) and article[k].strip()
+                            for k in ("title", "body"))):
+                return article
+            reason = "title / body がない"
+        print(f"  [WARN] Gemini の応答形式が不正（{i + 1}/3）: {reason}")
+    raise RuntimeError(f"Gemini の応答形式が不正: {reason}")
 
 
 def notify_telegram_error(message: str) -> None:
@@ -1454,7 +1520,9 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
         if encoding in ("euc-jp", "euc_jp", "shift_jis", "shift-jis"):
             params = {k: normalize_for_legacy_encoding(v) if isinstance(v, str) else v
                       for k, v in params.items()}
-        data = urllib.parse.urlencode(params, encoding=encoding).encode('ascii')
+        # 絵文字や機種依存文字など表現できない文字は、ブラウザのフォーム送信と同じく数値文字参照にする
+        data = urllib.parse.urlencode(
+            params, encoding=encoding, errors="xmlcharrefreplace").encode('ascii')
         h = {
             "User-Agent": JUGEM_UA,
             "Content-Type": "application/x-www-form-urlencoded",
@@ -1577,12 +1645,43 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
         **date_params,
         "action":      "insert",
     }
-    done_html, done_final = do_post(
-        form_action,
-        insert_params,
-        encoding=form_encoding,
-        extra_headers={"Referer": entry_final},
-    )
+    try:
+        pre_rss = _fetch_rss_eids()
+    except Exception as e:
+        print(f"  [WARN] 投稿前の RSS 取得失敗: {_format_http_error(e)}")
+        pre_rss = None
+
+    def find_posted_eid(reason: str) -> str:
+        """投稿の成否が不明なとき、RSS に増えた記事があればその eid を返す。
+
+        確かめられなければ FatalError。再試行すると二重投稿になり得るため。
+        """
+        print(f"  [WARN] 投稿結果が不明（{reason}）。RSS で確認します")
+        time.sleep(10)
+        # 古い日付の記事は RSS（最新30件）に載らないので、増えていなくても未投稿とは言えない
+        checkable = (pre_rss is not None
+                     and (post_at is None or datetime.now(JST) - post_at < timedelta(days=14)))
+        new: set[str] = set()
+        try:
+            new = _fetch_rss_eids() - (pre_rss or set())
+        except Exception as e:
+            print(f"  [WARN] RSS 取得失敗: {_format_http_error(e)}")
+            checkable = False
+        if checkable and new:
+            return max(new, key=int)
+        if checkable:
+            raise RuntimeError(f"JUGEM 投稿失敗: {reason}")
+        raise FatalError(f"JUGEM に投稿できたか確認できません。二重投稿を避けるため再試行しません: {reason}")
+
+    try:
+        done_html, done_final = do_post(
+            form_action,
+            insert_params,
+            encoding=form_encoding,
+            extra_headers={"Referer": entry_final},
+        )
+    except Exception as e:
+        return find_posted_eid(_format_http_error(e))
     print(f"  → POST 完了 URL: {done_final}")
 
     # 成功判定1: リダイレクト先 URL に eid が含まれている場合
@@ -1603,7 +1702,7 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
         print(f"  → 新規 eid 検出: {new_eid}")
         return new_eid
 
-    raise RuntimeError(f"JUGEM 投稿失敗: 新規 eid を検出できませんでした (URL={done_final})")
+    return find_posted_eid(f"新規 eid を検出できませんでした (URL={done_final})")
 
 
 def notify_telegram(title: str, body: str, blog_url: str) -> None:
@@ -1615,7 +1714,10 @@ def notify_telegram(title: str, body: str, blog_url: str) -> None:
     text = re.sub(r'<h\d[^>]*>', '\n【', text, flags=re.IGNORECASE)
     text = re.sub(r'</h\d>', '】\n', text, flags=re.IGNORECASE)
     text = re.sub(r'<[^>]+>', '', text)
-    text = re.sub(r'\n{3,}', '\n\n', text).strip()
+    text = re.sub(r'\n{3,}', '\n\n', html.unescape(text)).strip()
+    # sendMessage の上限は 4096 文字。超えると通知自体が届かないので本文を切り詰める
+    if len(text) > 3500:
+        text = text[:3500] + "…（続きはブログで）"
 
     message = f"📝 {title}\n\n{text}\n\n🔗 {blog_url}"
 
@@ -1634,8 +1736,9 @@ def notify_telegram(title: str, body: str, blog_url: str) -> None:
             result = json.loads(res.read())
         if not result.get("ok"):
             print(f"  [WARN] Telegram 通知失敗: {result}")
-    except urllib.error.URLError as e:
-        print(f"  [WARN] Telegram 通知エラー: {e}")
+    except Exception as e:
+        # 投稿は済んでいるので、ここで例外を出すと再試行で二重投稿になる
+        print(f"  [WARN] Telegram 通知エラー: {_format_http_error(e)}")
 
 
 def blog_post_datetime(target_date, now=None):
@@ -1687,6 +1790,9 @@ def main():
     # ワークフローの timeout-minutes（200分）より短くし、強制終了される前に
     # 自分で失敗を確定させて Telegram へエラー通知を送れるようにする
     deadline = now + RETRY_WINDOW
+    # 締切直前に始まった試行も timeout-minutes の前に終わるようにする
+    global _gemini_deadline
+    _gemini_deadline = deadline + timedelta(minutes=15)
     print(f"  投稿締切: {deadline.strftime('%Y-%m-%d %H:%M JST')}", flush=True)
     # リトライ中に 18:00 をまたいでも対象日が変わらないよう、起動時に一度だけ決める
     run_target_date = resolve_target_date(now, os.environ.get("TARGET_DATE", "").strip())
@@ -1737,7 +1843,7 @@ def main():
 
             # カレンダーの「映画 〇〇」予定は鑑賞した映画として扱う
             # （予定一覧からは除外し、TMDB 情報付きで【鑑賞した映画】に載せる）
-            movie_event_pattern = re.compile(r"^(?:\d{1,2}:\d{2}|終日)\s+映画[　 :：、,]?\s*(.+)")
+            movie_event_pattern = re.compile(r"^(?:\d{1,2}:\d{2}|終日)\s+" + _MOVIE_TITLE_RE)
             remaining_events: list[str] = []
             for ev in gcal_events:
                 m = movie_event_pattern.match(ev)
@@ -1809,7 +1915,8 @@ def main():
                     break
                 print(f"⚠️  {len(missing)} 件が記事に未反映。再生成します ({retry}/2)...")
                 for x in missing:
-                    print(f"   - {x[:60]}")
+                    # ログは公開されるので、本文ではなく種別だけを出す
+                    print(f"   - {x.split(':')[0]}")
                 article = format_with_gemini(
                     messages, weather, github_activity, gcal_events,
                     url_summaries, location_names, movie_infos, news_headlines,
@@ -1823,7 +1930,12 @@ def main():
                 missing = coverage.find_missing(data_items, body, article.get("coverage"))
             if missing:
                 print(f"⚠️  再生成後も {len(missing)} 件が未反映のため、記事末尾に追記します")
-                lis = "".join(f"<li>{html.escape(x)}</li>" for x in missing)
+                # 予定には会社名・個人名が含まれ得るため、原文のままでは公開しない
+                events = [x for x in missing if x.startswith("予定: ")]
+                lines = [x for x in missing if x not in events]
+                if events:
+                    lines.append(f"そのほかの予定が{len(events)}件")
+                lis = "".join(f"<li>{html.escape(x)}</li>" for x in lines)
                 body += f"<p><b>そのほかの記録</b></p><ul>{lis}</ul>"
 
             # 4. JUGEM に投稿
@@ -1840,8 +1952,11 @@ def main():
             print("✅  Telegram 通知完了")
             return  # 成功: ループ終了
 
+        except FatalError as e:
+            print(f"\n❌ 試行 {attempt} 失敗（再試行しません）: {e}", flush=True)
+            raise
         except Exception as e:
-            last_error = str(e)
+            last_error = _format_http_error(e)
             print(f"\n❌ 試行 {attempt} 失敗: {last_error}", flush=True)
 
             next_time = datetime.now(JST) + timedelta(minutes=30)
