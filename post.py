@@ -19,6 +19,7 @@ from datetime import datetime, timezone, timedelta
 
 import collect
 import coverage
+import daily_record
 import inbox
 import notify
 import privacy
@@ -92,10 +93,11 @@ def _get_json(url: str, timeout: float = 15, attempts: int = 3):
         time.sleep(2 * (i + 1))
 
 
-def get_weather(location: str, target_date=None) -> str:
+def get_weather(location: str, target_date=None, stats: dict | None = None) -> str:
     """Open-Meteo から対象日（JST）の天気の日別まとめを取得する（APIキー不要）。
 
     投稿は対象日が終わった後に行うため、「現在の天気」ではなく対象日の実績を使う。
+    stats を渡すと、整形前の値を日次記録用に書き込む（失敗時は書き込まない）。
     """
     if not location:
         return ""
@@ -126,6 +128,10 @@ def get_weather(location: str, target_date=None) -> str:
         desc = _WMO_WEATHER.get(daily["weather_code"][0], "不明")
         t_max = round(daily["temperature_2m_max"][0])
         t_min = round(daily["temperature_2m_min"][0])
+        if stats is not None:
+            stats["weather"] = {"location": location, "desc": desc,
+                                "max": daily["temperature_2m_max"][0],
+                                "min": daily["temperature_2m_min"][0]}
         return f"{location}: {desc}、最高 {t_max}℃／最低 {t_min}℃"
     except Exception as e:
         print(f"  [WARN] 天気取得失敗: {_format_http_error(e)}")
@@ -177,8 +183,12 @@ def _fetch_push_commits(repo_full: str, before: str, head: str, token: str = "")
     return messages
 
 
-def get_github_activity(username: str, token: str = "", target_date=None) -> list[str]:
-    """GitHub API から対象日（JST）のアクティビティを取得する。"""
+def get_github_activity(username: str, token: str = "", target_date=None,
+                        stats: dict | None = None) -> list[str]:
+    """GitHub API から対象日（JST）のアクティビティを取得する。
+
+    stats を渡すと、対象日を取りこぼしなく見られた場合だけ件数を書き込む。
+    """
     if not username:
         return []
     url = f"https://api.github.com/users/{username}/events?per_page=100"
@@ -271,11 +281,23 @@ def get_github_activity(username: str, token: str = "", target_date=None) -> lis
                                   else f"リポジトリ {repo} を作成")
                 seen.add(key)
 
+    if stats is not None:
+        # API が返すのは直近30日・最大100件。対象日がその外なら 0 件でも「なし」とは言えない
+        oldest = min((e["created_at"] for e in events), default="")
+        day_start = datetime(target_date.year, target_date.month, target_date.day,
+                             tzinfo=JST).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent = (datetime.now(JST).date() - target_date).days < 30
+        if recent and (len(events) < 100 or oldest < day_start):
+            stats["github_count"] = len(activities)
     return activities
 
 
-def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, target_date=None) -> list[str]:
-    """Google Calendar API から指定日（JST）の予定を取得する。"""
+def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, target_date=None,
+                    stats: dict | None = None) -> list[str]:
+    """Google Calendar API から指定日（JST）の予定を取得する。
+
+    stats を渡すと、全カレンダーを読めた場合だけ件数を書き込む。
+    """
     if not all([client_id, client_secret, refresh_token]):
         return []
 
@@ -318,6 +340,7 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
     except Exception as e:
         print(f"  [WARN] カレンダー一覧取得失敗（primary のみ使用）: {e}")
         calendar_ids = []
+        stats = None
     if not calendar_ids:
         calendar_ids = ["primary"]
 
@@ -346,6 +369,7 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
                 items = json.loads(res.read()).get("items", [])
         except Exception as e:
             print(f"  [WARN] Google Calendar イベント取得失敗（{cal_no} 件目）: {e}")
+            stats = None
             continue
         for item in items:
             if item.get("status") == "cancelled":
@@ -365,6 +389,8 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
         if text not in seen:
             events.append(text)
             seen.add(text)
+    if stats is not None:
+        stats["event_count"] = len(events)
     return events
 
 
@@ -652,8 +678,11 @@ def _exercise_end_date(interval: dict):
     return end.astimezone(JST).date()
 
 
-def _fetch_exercises(auth_header: dict, target_date) -> list[str]:
-    """target_date（JST）中に終了した運動セッションを「種類（N分）」のリストで返す。"""
+def _fetch_exercises(auth_header: dict, target_date, sessions: list | None = None) -> list[str]:
+    """target_date（JST）中に終了した運動セッションを「種類（N分）」のリストで返す。
+
+    sessions を渡すと、整形前の種類と分数を追加する。
+    """
     prev_date = target_date - timedelta(days=1)
     next_date = target_date + timedelta(days=1)
     ex_filter = (
@@ -704,12 +733,16 @@ def _fetch_exercises(auth_header: dict, target_date) -> list[str]:
         if secs is not None:
             mins = int(secs / 60)
         exercises.append(f"{ex_type}（{mins}分）" if mins else ex_type)
+        if sessions is not None:
+            sessions.append({"type": ex_type, "minutes": mins})
     return exercises
 
 
-def get_health_data(client_id: str, client_secret: str, refresh_token: str, target_date=None) -> dict:
+def get_health_data(client_id: str, client_secret: str, refresh_token: str, target_date=None,
+                    stats: dict | None = None) -> dict:
     """Google Health API v4 から健康データ（歩数・睡眠時間）を取得する。
     Fitbit Air のデータは Google Health アプリ経由で同期される。
+    stats を渡すと、戻り値では丸め・整形されている距離と運動の元の値を書き込む。
     """
     if not all([client_id, client_secret, refresh_token]):
         return {}
@@ -780,6 +813,8 @@ def get_health_data(client_id: str, client_secret: str, refresh_token: str, targ
             if key == "distance_km":
                 # 単位は常にミリメートル（DistanceRollupValue.millimetersSum）
                 result[key] = round(total / 1_000_000, 1)
+                if stats is not None:
+                    stats["distance_m"] = round(total / 1000)
             else:
                 result[key] = int(total)
         except Exception as e:
@@ -791,7 +826,10 @@ def get_health_data(client_id: str, client_secret: str, refresh_token: str, targ
     # 前日開始〜当日終了のセッションも拾うため開始日で前日〜当日を取得し、
     # 終了日（ローカル日付）が対象日のものだけを Python 側で残す。
     try:
-        exercises = _fetch_exercises(auth_header, target_date)
+        sessions: list[dict] = []
+        exercises = _fetch_exercises(auth_header, target_date, sessions)
+        if stats is not None:
+            stats["exercises"] = sessions
         if exercises:
             result["exercises"] = exercises
     except Exception as e:
@@ -882,7 +920,7 @@ def get_week_posts(start_date, end_date) -> list[dict]:
         return []
 
 
-def _load_collected_messages(target_date) -> list[dict]:
+def _load_collected_messages(target_date, stats: dict | None = None) -> list[dict]:
     """収集を1回実行し、Gist から保存済みメモを読む。
 
     Gist が使えない場合は Telegram を直接読む。その際は offset を渡さないため
@@ -912,6 +950,9 @@ def _load_collected_messages(target_date) -> list[dict]:
     else:
         print("  [WARN] GIST_ID / GIST_TOKEN が未設定のため Telegram を直接読み出します")
 
+    # 収集済みのメモを読めていないので、件数を実数とみなせない
+    if stats is not None:
+        stats["memos_incomplete"] = True
     fetch_limit = 100
     updates = collect.fetch_updates(TELEGRAM_TOKEN, 0, limit=fetch_limit)
     if len(updates) >= fetch_limit:
@@ -942,8 +983,11 @@ _MOVIE_TITLE_RE = r"映画(?!館|を|鑑賞)[　 :：、,]?\s*(.+)"
 _MOVIE_PATTERN = re.compile("^" + _MOVIE_TITLE_RE, re.MULTILINE)
 
 
-def get_today_messages(target_date=None):
-    """収集済みメモから対象日のメモ・URL・位置情報・映画を取り出す。"""
+def get_today_messages(target_date=None, stats: dict | None = None):
+    """収集済みメモから対象日のメモ・URL・位置情報・映画を取り出す。
+
+    stats を渡すと、メモを欠けなく読めた場合だけ件数を日次記録用に書き込む。
+    """
     if target_date is None:
         target_date = resolve_target_date(datetime.now(JST))
 
@@ -953,7 +997,8 @@ def get_today_messages(target_date=None):
     cutoff_ts = int(cutoff.timestamp())
     upper_ts = int((cutoff + timedelta(days=1)).timestamp())
 
-    collected = _load_collected_messages(target_date)
+    # 写真だけのメッセージは保存のみ。記事・件数・診断ログには含めない
+    collected = [m for m in _load_collected_messages(target_date, stats) if collect.is_memo(m)]
     # inbox のメモも同じ取得ウィンドウで絞り込むため、先に ts 昇順でマージしておく
     inbox_messages = inbox.load_messages(INBOX_DIR)
     stored = inbox.merge(collected, inbox_messages)
@@ -983,6 +1028,13 @@ def get_today_messages(target_date=None):
         loc = item.get("location")
         if loc:
             found_locations.append(loc)
+
+    if stats is not None:
+        # 保持期間を過ぎた日のメモは消えているので、0 件でも「なし」とは言えない
+        expired = (datetime.now(JST).date() - target_date).days >= collect.KEEP_DAYS
+        if not (expired or stats.pop("memos_incomplete", False)):
+            stats["memo_count"] = len(messages)
+            stats["location_count"] = len(found_locations)
 
     # 診断ログ: 保存済みメモが何件あり、そのうち何件が対象日かを毎回出力する
     diag_dates: dict[str, int] = {}
@@ -1359,8 +1411,9 @@ def format_with_gemini(
   - 形式: <p><b>本日のよかったこと</b></p><ul><li>...</li><li>...</li><li>...</li></ul>
 - マークダウン不可
 - 使用する文字は JIS X 0208 の範囲に限る。en ダッシュ（–）・em ダッシュ（—）・カーリークォート（' ' " "）・黒丸（•）などの欧文特殊記号は使用しない
+- summary には、本文に書いた主な出来事を100字程度の1段落でまとめる。本文にない事柄や固有名詞は書かない
 - 必ず以下の JSON 形式のみで返す（コードブロック不要）:
-{{"title": "記事タイトル", "body": "<h3>...</h3><p>...</p>...<p><b>本日のよかったこと</b></p><ul><li>...</li></ul>", "coverage": {{"M1": "本文からそのまま写した抜粋", "C1": "..."}}}}
+{{"title": "記事タイトル", "body": "<h3>...</h3><p>...</p>...<p><b>本日のよかったこと</b></p><ul><li>...</li></ul>", "coverage": {{"M1": "本文からそのまま写した抜粋", "C1": "..."}}, "summary": "本文の要約"}}
 {memo_section}
 {extra_sections}"""
 
@@ -1769,6 +1822,42 @@ def check_posted_date(post_id: str, title: str, target_date) -> None:
         print(f"  → 記事の日付が対象日 {target_date} であることを確認")
 
 
+def save_daily_record(target_date, post_id: str, article: dict, stats: dict,
+                      location_names: list[str], movie_infos: list[dict], health_data: dict) -> None:
+    """投稿した日の記録を Gist に残す。
+
+    投稿は済んでいるので、失敗しても例外を出さない（出すと再試行で二重投稿になる）。
+    """
+    if not (GIST_ID and GIST_TOKEN):
+        print("  [WARN] GIST_ID / GIST_TOKEN が未設定のため日次記録を保存しません")
+        return
+    try:
+        memos_known = "memo_count" in stats
+        movies = [m["title"] for m in movie_infos if m.get("title")]
+        metrics = {
+            **stats,
+            **{k: health_data.get(k)
+               for k in ("steps", "sleep_minutes", "calories", "active_minutes")},
+            # 空リストを「なし」とみなせるのは、元データを読めているときだけ
+            "movies": movies if movies or (memos_known and "event_count" in stats) else None,
+            "places": location_names if location_names or stats.get("location_count") == 0 else None,
+        }
+        record = daily_record.build(
+            target_date.isoformat(), post_id, article["title"],
+            daily_record.make_summary(article.get("summary"), article["body"]),
+            datetime.now(JST).isoformat(timespec="seconds"), metrics,
+        )
+        daily_record.save(GIST_ID, GIST_TOKEN, record)
+        print("  → 日次記録を保存")
+    except Exception as e:
+        msg = f"記事は投稿済みですが、{target_date} の日次記録を保存できませんでした: {_format_http_error(e)}"
+        print(f"  [WARN] {msg}")
+        try:
+            notify_telegram_error(msg)
+        except Exception:
+            pass
+
+
 def main():
     print(f"=== 実行開始: {datetime.now(JST).strftime('%Y-%m-%d %H:%M JST')} ===", flush=True)
 
@@ -1814,9 +1903,12 @@ def main():
         print(f"\n--- 試行 {attempt} 回目: {now.strftime('%H:%M JST')} ---", flush=True)
 
         try:
+            stats: dict = {}  # 日次記録用の整形前の値。試行ごとに作り直す
+
             # 1. Telegram からメモ取得
             print("📨 Telegram からメッセージを取得中...")
-            messages, url_summaries, location_names, movie_infos, target_date = get_today_messages(run_target_date)
+            messages, url_summaries, location_names, movie_infos, target_date = get_today_messages(
+                run_target_date, stats=stats)
 
             if messages:
                 print(f"✅  {len(messages)} 件取得")
@@ -1833,13 +1925,14 @@ def main():
 
             # 2. 補足情報を収集
             print("\n🌤️  補足情報を収集中...")
-            weather = get_weather(WEATHER_LOCATION, target_date)
+            weather = get_weather(WEATHER_LOCATION, target_date, stats=stats)
             if weather:
                 print(f"   天気: {weather}")
-            github_activity = get_github_activity(GITHUB_USERNAME, GH_API_TOKEN, target_date)
+            github_activity = get_github_activity(GITHUB_USERNAME, GH_API_TOKEN, target_date, stats=stats)
             if github_activity:
                 print(f"   GitHub: {len(github_activity)} 件")
-            gcal_events = get_gcal_events(GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN, target_date)
+            gcal_events = get_gcal_events(
+                GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN, target_date, stats=stats)
             if gcal_events:
                 print(f"   カレンダー: {len(gcal_events)} 件")
 
@@ -1870,7 +1963,7 @@ def main():
                 print("💪 Google Fit から健康データを取得中...")
                 health_data = get_health_data(
                     GHEALTH_CLIENT_ID, GHEALTH_CLIENT_SECRET,
-                    GHEALTH_REFRESH_TOKEN, target_date,
+                    GHEALTH_REFRESH_TOKEN, target_date, stats=stats,
                 )
                 if health_data:
                     steps = health_data.get("steps")
@@ -1950,6 +2043,8 @@ def main():
             blog_url = f"{BLOG_BASE_URL}/?eid={post_id}"
             print(f"✅  投稿完了！ post_id = {post_id}")
             print(f"   URL: {blog_url}")
+            save_daily_record(target_date, post_id, article, stats,
+                              location_names, movie_infos, health_data)
             check_posted_date(post_id, title, target_date)
 
             # 5. Telegram に通知

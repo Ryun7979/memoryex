@@ -32,10 +32,27 @@ def _pick_message(update: dict) -> dict:
     return {}
 
 
+def _pick_photo(msg: dict) -> dict:
+    """写真メッセージから最大サイズの情報を取り出す。写真でなければ空。"""
+    sizes = [p for p in msg.get("photo") or [] if p.get("file_id")]
+    if not sizes:
+        return {}
+    best = max(sizes, key=lambda p: p.get("width", 0) * p.get("height", 0))
+    photo = {k: best[k] for k in ("file_id", "file_unique_id", "width", "height") if k in best}
+    if msg.get("media_group_id"):
+        photo["media_group_id"] = msg["media_group_id"]
+    return photo
+
+
+def is_memo(item: dict) -> bool:
+    """記事の材料になるメモか。写真だけのメッセージは False。"""
+    return bool(item.get("text") or item.get("location"))
+
+
 def extract_messages(updates: list, chat_id: str) -> list:
     """対象チャットの更新をメモ用の辞書に正規化する。
 
-    本文（text / caption）も位置情報も無いメッセージは保存しない。
+    本文（text / caption）も位置情報も写真も無いメッセージは保存しない。
     """
     out = []
     for update in updates:
@@ -55,7 +72,10 @@ def extract_messages(updates: list, chat_id: str) -> list:
         loc = msg.get("location")
         if loc:
             item["location"] = {"lat": loc["latitude"], "lon": loc["longitude"]}
-        if not item["text"] and "location" not in item:
+        photo = _pick_photo(msg)
+        if photo:
+            item["photo"] = photo
+        if not is_memo(item) and not photo:
             continue
         out.append(item)
     return out
@@ -144,11 +164,11 @@ def collect_once(telegram_token: str, chat_id: str, gist_id: str, gist_token: st
         "messages": merge_messages(state["messages"], new_items, today),
     }
 
-    print(f"  取得した更新: {len(updates)} 件 / 新規メモ: {len(new_items)} 件")
-    print(f"  保存後のメモ総数: {len(next_state['messages'])} 件")
+    print(f"  取得した更新: {len(updates)} 件 / 新規メモ: {sum(map(is_memo, new_items))} 件")
+    print(f"  保存後のメモ総数: {sum(map(is_memo, next_state['messages']))} 件")
     print(f"  次回 offset: {state['offset']} -> {next_state['offset']}")
     for item in new_items if privacy.show_private() else []:
-        preview = item["text"][:40] or "(位置情報)"
+        preview = item["text"][:40] or ("(位置情報)" if "location" in item else "(写真)")
         print(f"    + [{item['date']}] {preview}")
 
     if dry_run:

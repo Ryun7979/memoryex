@@ -181,7 +181,7 @@ class GetTodayMessagesWithInboxTest(InboxDirTestCase):
              patch.object(post, "_fetch_blog_posts",
                           lambda *a, **k: [{"date": "2026-11-18"}]), \
              patch.object(post, "_load_collected_messages",
-                          lambda target_date: list(telegram_messages)), \
+                          lambda target_date, stats=None: list(telegram_messages)), \
              patch.object(post, "fetch_url_summary",
                           lambda u: {"title": "T", "description": "D", "url": u}), \
              patch.object(post, "reverse_geocode", lambda lat, lon: f"{lat},{lon}"), \

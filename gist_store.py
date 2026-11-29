@@ -42,6 +42,35 @@ def _request(url: str, token: str, method: str = "GET", payload: bytes = None) -
         return json.loads(res.read())
 
 
+def load_json(gist_id: str, token: str, filename: str):
+    """Gist のファイルを JSON として読む。ファイルが無いと確かめられたときだけ None を返す。
+
+    切り詰め・空・JSON 破損は、呼び出し側が空のデータで上書きしないよう例外にする。
+    """
+    data = _request(f"{GIST_API}/{gist_id}", token)
+    files = data.get("files")
+    if not isinstance(files, dict):
+        raise RuntimeError("Gist のファイル一覧を取得できません")
+    if filename not in files:
+        if data.get("truncated"):
+            raise RuntimeError(f"Gist のファイル一覧が切り詰められ、{filename} の有無を確認できません")
+        return None
+    entry = files[filename] or {}
+    if entry.get("truncated"):
+        raise RuntimeError(f"Gist の {filename} が大きすぎて切り詰められました")
+    try:
+        return json.loads(entry.get("content") or "")
+    except (json.JSONDecodeError, TypeError) as e:
+        raise RuntimeError(f"Gist の {filename} が JSON として不正です: {e}")
+
+
+def save_json(gist_id: str, token: str, filename: str, value) -> None:
+    """Gist の1ファイルだけを書き換える。ほかのファイルには触れない。"""
+    content = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    body = json.dumps({"files": {filename: {"content": content}}}).encode()
+    _request(f"{GIST_API}/{gist_id}", token, method="PATCH", payload=body)
+
+
 def load_state(gist_id: str, token: str, filename: str = DEFAULT_FILENAME) -> dict:
     """Gist から状態を読み出す。ファイルが無い・空の場合は初期状態を返す。"""
     data = _request(f"{GIST_API}/{gist_id}", token)
