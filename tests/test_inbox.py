@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
+from unittest import mock
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -301,6 +302,52 @@ class FindDateFieldsTest(unittest.TestCase):
 
     def test_年月日が揃わなければ使わない(self):
         self.assertEqual(post.find_date_fields(["year", "month", "hour"]), {})
+
+
+class PostedDateTest(unittest.TestCase):
+    RSS = """<?xml version="1.0" encoding="utf-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+  xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<item><title>同じ題名</title><link>https://nadaryu.jugem.cc/?eid=3870</link>
+<dc:date>2026-11-28T08:28:13+09:00</dc:date></item>
+<item><title>同じ題名</title><link>https://nadaryu.jugem.cc/?eid=3868</link>
+<dc:date>2026-11-27T22:53:30+09:00</dc:date></item>
+</rdf:RDF>""".encode("utf-8")
+
+    def _check(self, post_id):
+        with mock.patch.object(post.urllib.request, "urlopen") as urlopen, \
+             mock.patch.object(post, "notify_telegram_error") as notify_error:
+            urlopen.return_value.__enter__.return_value.read.return_value = self.RSS
+            post.check_posted_date(post_id, "同じ題名", date(2026, 11, 27))
+        return notify_error
+
+    def test_同じ題名の別記事があってもずれを検知する(self):
+        self._check("3870").assert_called_once()
+
+    def test_日付が一致していれば通知しない(self):
+        self._check("3868").assert_not_called()
+
+
+class SetDateTest(unittest.TestCase):
+    def test_日時欄を送りset_dateは0にする(self):
+        form = ('<meta charset="utf-8"><form action="?mode=write">'
+                + "".join(f'<input type="text" name="{n}" value="x">'
+                          for n in ("year", "month", "day", "hour", "minute"))
+                + "</form>")
+        form_res, done_res = mock.MagicMock(), mock.MagicMock()
+        for res, body, url in ((form_res, form, "https://x.jugem.cc/manage/?mode=entry"),
+                               (done_res, "", "https://x.jugem.cc/manage/?eid=1")):
+            res.__enter__.return_value.read.return_value = body.encode()
+            res.__enter__.return_value.geturl.return_value = url
+            res.__enter__.return_value.headers.get.return_value = "text/html; charset=utf-8"
+        opener = mock.MagicMock()
+        opener.open.side_effect = [form_res, done_res]
+        with mock.patch.object(post, "jugem_login", return_value=(opener, "https://x.jugem.cc/manage/")):
+            post.post_to_jugem("t", "b", post_at=datetime(2026, 11, 28, 23, 59, tzinfo=JST))
+        sent = dict(post.urllib.parse.parse_qsl(opener.open.call_args_list[1].args[0].data.decode()))
+        self.assertEqual(sent["set_date"], "0")
+        self.assertEqual([sent[k] for k in ("year", "month", "day", "hour", "minute")],
+                         ["2026", "11", "28", "23", "59"])
 
 
 if __name__ == "__main__":

@@ -836,7 +836,8 @@ def _fetch_blog_posts(start_date, end_date) -> list[dict]:
                     pass
         if d is None or not (start_date <= d <= end_date):
             continue
-        posts.append({"date": d.isoformat(), "title": title, "summary": desc})
+        link = (item.findtext("{*}link") or "").strip()
+        posts.append({"date": d.isoformat(), "title": title, "summary": desc, "url": link})
     posts.sort(key=lambda p: p["date"])
     return posts
 
@@ -1572,7 +1573,7 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
         "description": body,
         "sequel":      "",
         "state":       "1",   # 1=公開, 0=下書き（JUGEM の実際の仕様に合わせる）
-        "set_date":    "1" if date_params else "0",
+        "set_date":    "0",   # 1 にすると年月日時分の指定が無視され、投稿した瞬間の日時になる
         **date_params,
         "action":      "insert",
     }
@@ -1644,14 +1645,15 @@ def blog_post_datetime(target_date, now=None):
     return min(now, end_of_day)
 
 
-def check_posted_date(title: str, target_date) -> None:
+def check_posted_date(post_id: str, title: str, target_date) -> None:
     """投稿された記事の日付が対象日になっているかを RSS で確かめ、ずれていれば警告する。"""
     try:
         posts = _fetch_blog_posts(target_date, datetime.now(JST).date())
     except Exception as e:
         print(f"  [WARN] 投稿日の確認に失敗: {e}")
         return
-    dates = [p["date"] for p in posts if p["title"] == title]
+    # 同じ題名の別記事と取り違えないよう eid で照合する
+    dates = [p["date"] for p in posts if re.search(rf"[?&]eid={post_id}(?!\d)", p["url"])]
     if not dates:
         print("  [WARN] RSS に投稿した記事がまだ見つからないため、投稿日を確認できませんでした")
     elif target_date.isoformat() not in dates:
@@ -1830,7 +1832,7 @@ def main():
             blog_url = f"{BLOG_BASE_URL}/?eid={post_id}"
             print(f"✅  投稿完了！ post_id = {post_id}")
             print(f"   URL: {blog_url}")
-            check_posted_date(title, target_date)
+            check_posted_date(post_id, title, target_date)
 
             # 5. Telegram に通知
             print("\n📨 Telegram に通知中...")
