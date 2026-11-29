@@ -71,19 +71,26 @@ def _is_day(day) -> bool:
             and all(isinstance(p, dict) for p in day["posts"]))
 
 
+def load(gist_id: str, token: str, name: str):
+    """月別ファイルを読む。無ければ None、正しく読めなければ例外。"""
+    data = gist_store.load_json(gist_id, token, name)
+    if data is None:
+        return None
+    days = data.get("days") if isinstance(data, dict) else None
+    if (not isinstance(days, dict) or data.get("version") != VERSION
+            or not all(_is_day(d) for d in days.values())):
+        raise RuntimeError(f"Gist の {name} が想定した形式ではありません")
+    return data
+
+
 def save(gist_id: str, token: str, record: dict) -> None:
     """月別ファイルに1日分を書き加える。
 
     既存ファイルを正しく読めないときは例外を送出し、書き込まない（空で上書きしないため）。
     """
     name = filename(record["date"])
-    data = gist_store.load_json(gist_id, token, name)
-    if data is None:
-        data = {"version": VERSION, "days": {}}
-    days = data.get("days") if isinstance(data, dict) else None
-    if (not isinstance(days, dict) or data.get("version") != VERSION
-            or not all(_is_day(d) for d in days.values())):
-        raise RuntimeError(f"Gist の {name} が想定した形式ではありません")
+    data = load(gist_id, token, name) or {"version": VERSION, "days": {}}
+    days = data["days"]
     days[record["date"]] = merge(days.get(record["date"]), record)
     data["days"] = dict(sorted(days.items()))
     gist_store.save_json(gist_id, token, name, data)

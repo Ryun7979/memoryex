@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 import email.utils
 from datetime import datetime, timezone, timedelta
 
+import backfill
 import collect
 import coverage
 import daily_record
@@ -61,6 +62,8 @@ class FatalError(RuntimeError):
 
 # Gemini の呼び出しを打ち切る時刻。main() が起動時に設定する
 _gemini_deadline = None
+# 429 で別モデルへ切り替えずに諦めるか。補完で無料枠を使い切らないため
+_gemini_stop_on_429 = False
 
 _WMO_WEATHER = {
     0: "快晴", 1: "晴れ", 2: "晴れ時々曇り", 3: "曇り",
@@ -1170,6 +1173,8 @@ def _call_gemini(prompt: str, effort: str = "high") -> str:
                 # 400/401/402/403/404 は設定・課金・モデル名の問題で、待っても回復しない
                 if e.code not in (400, 401, 402, 403, 404):
                     permanent = False
+                if e.code == 429 and _gemini_stop_on_429:
+                    raise FatalError("Gemini の利用枠を超えました（429）")
                 if e.code == 429:
                     # 日次クォータ超過: リトライしても解決しないので即フォールバック
                     print(f"  Gemini 429 クォータ超過。次のモデルへフォールバック...")
@@ -1215,6 +1220,7 @@ def format_with_gemini(
     week_posts: list[dict] = [],
     target_date=None,
     missing_feedback: list[str] = [],
+    backfilling: bool = False,
 ) -> dict:
     """Gemini API でメモをブログ記事に整形する。"""
     if target_date is None:
@@ -1343,6 +1349,13 @@ def format_with_gemini(
   - 形式: <p><b>本日のニュースピックアップ</b></p><ul><li><a href="URL">タイトル</a> - 概要</li>...</ul>
   - ニュースは事実のみ掲載し、個人的な意見や感想は加えない
 - カレンダーの予定に含まれる著名な会社名・組織名・個人名は、そのまま記載せず「ある会社」「ある団体」「知人」などの曖昧な表現に置き換える"""
+
+    if backfilling:
+        # 保持期間や障害でメモが失われていることがあるので、無かったとは書かせない
+        requirements = re.sub(
+            r"- 【メモ】がないため.*\n- 冒頭付近で.*\n",
+            "- 天気・予定・健康データなど、提供された情報を中心にまとめる\n", requirements)
+        requirements += "\n- メモやその投稿の有無、記録が残っていないことには触れない"
 
     feedback_section = ""
     if missing_feedback:
@@ -1545,10 +1558,11 @@ def find_date_fields(field_names: list[str]) -> dict[str, str]:
     return found
 
 
-def post_to_jugem(title: str, body: str, post_at=None) -> str:
+def post_to_jugem(title: str, body: str, post_at=None, before_submit=None) -> str:
     """JUGEM ブログ管理画面フォームで記事を投稿する。
 
     post_at（JST の datetime）を渡すと、記事の投稿日時をその日時に指定する。
+    before_submit を渡すと、日時を指定できない場合は投稿せず、送信の直前に呼び出す。
     """
     opener, manage_base = jugem_login()
     print(f"  → ログイン成功: {manage_base}")
@@ -1677,6 +1691,8 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
                       "minute": f"{post_at.minute:02d}"}
             date_params = {name: values[key] for key, name in date_fields.items()}
             print(f"  → 投稿日時を {post_at.strftime('%Y-%m-%d %H:%M')} に指定（項目: {date_fields}）")
+        elif before_submit is not None:
+            raise RuntimeError("投稿フォームに日時指定欄が見つからないため補完できません")
         else:
             print("  [WARN] 投稿フォームに日時指定欄が見つからないため、現在時刻で投稿します")
             print(f"  [WARN] フォームの項目名: {field_names}")
@@ -1728,6 +1744,8 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
             raise RuntimeError(f"JUGEM 投稿失敗: {reason}")
         raise FatalError(f"JUGEM に投稿できたか確認できません。二重投稿を避けるため再試行しません: {reason}")
 
+    if before_submit is not None:
+        before_submit()
     try:
         done_html, done_final = do_post(
             form_action,
@@ -1858,6 +1876,321 @@ def save_daily_record(target_date, post_id: str, article: dict, stats: dict,
             pass
 
 
+BACKFILL_NOTE = "この記事は、後日あらためてまとめたものです。"
+
+
+def ensure_material(stats: dict, messages, gcal_events, github_activity,
+                    location_names, movie_infos) -> None:
+    """補完記事の材料があるかを確かめる。天気・健康データだけでは記事にしない。
+
+    取得に失敗して空になっている可能性があれば、材料不足とせず通常の失敗として扱う。
+    """
+    if any((messages, gcal_events, github_activity, location_names, movie_infos)):
+        return
+    unknown = (
+        (all([GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN]) and "event_count" not in stats)
+        or (GITHUB_USERNAME and "github_count" not in stats)
+        or stats.get("location_count") != 0
+    )
+    if unknown:
+        raise RuntimeError("記事の材料を取得できませんでした")
+    raise backfill.ThinMaterial("メモ・予定などの材料がありません")
+
+
+def publish_day(run_target_date, before_submit=None) -> str:
+    """1日分の記事を生成して投稿し、eid を返す。
+
+    before_submit を渡すと補完として扱う。投稿を送信する直前に呼び、例外なら投稿しない。
+    """
+    backfilling = before_submit is not None
+    stats: dict = {}  # 日次記録用の整形前の値。試行ごとに作り直す
+
+    # 1. Telegram からメモ取得
+    print("📨 Telegram からメッセージを取得中...")
+    messages, url_summaries, location_names, movie_infos, target_date = get_today_messages(
+        run_target_date, stats=stats)
+
+    if messages:
+        print(f"✅  {len(messages)} 件取得")
+        for i, m in enumerate(messages if privacy.show_private() else [], 1):
+            print(f"   {i}. {m[:60]}{'...' if len(m) > 60 else ''}")
+        if url_summaries:
+            print(f"   URL: {len(url_summaries)} 件取得")
+        if location_names:
+            print(f"   位置情報: {len(location_names)} 件取得")
+        if movie_infos:
+            print(f"   映画: {len(movie_infos)} 件取得")
+    elif not backfilling:
+        print("📰 今日のメモなし。ニュースピックアップ記事を生成します。")
+
+    if backfilling and "memo_count" not in stats:
+        raise RuntimeError("保存済みのメモを正しく読めませんでした")
+
+    # 2. 補足情報を収集
+    print("\n🌤️  補足情報を収集中...")
+    weather = get_weather(WEATHER_LOCATION, target_date, stats=stats)
+    if weather:
+        print(f"   天気: {weather}")
+    github_activity = get_github_activity(GITHUB_USERNAME, GH_API_TOKEN, target_date, stats=stats)
+    if github_activity:
+        print(f"   GitHub: {len(github_activity)} 件")
+    gcal_events = get_gcal_events(
+        GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN, target_date, stats=stats)
+    if gcal_events:
+        print(f"   カレンダー: {len(gcal_events)} 件")
+
+    # カレンダーの「映画 〇〇」予定は鑑賞した映画として扱う
+    # （予定一覧からは除外し、TMDB 情報付きで【鑑賞した映画】に載せる）
+    movie_event_pattern = re.compile(r"^(?:\d{1,2}:\d{2}|終日)\s+" + _MOVIE_TITLE_RE)
+    remaining_events: list[str] = []
+    for ev in gcal_events:
+        m = movie_event_pattern.match(ev)
+        title = m.group(1).strip() if m else ""
+        if title and all(title != mi.get("title") for mi in movie_infos):
+            movie_infos.append(fetch_movie_info(title))
+            print("   カレンダーから映画を検出"
+                  + (f": {title}" if privacy.show_private() else ""))
+        else:
+            remaining_events.append(ev)
+    gcal_events = remaining_events
+
+    news_headlines: list[dict] = []
+    if backfilling:
+        ensure_material(stats, messages, gcal_events, github_activity, location_names, movie_infos)
+
+    if not messages and not backfilling:
+        print("📰 Yahoo!ニュース取得中...")
+        news_headlines = get_news_headlines(5, target_date)
+        print(f"   ニュース: {len(news_headlines)} 件取得")
+
+    # 健康データ（Google Fit / Fitbit Air）
+    health_data: dict = {}
+    if GHEALTH_REFRESH_TOKEN:
+        print("💪 Google Fit から健康データを取得中...")
+        health_data = get_health_data(
+            GHEALTH_CLIENT_ID, GHEALTH_CLIENT_SECRET,
+            GHEALTH_REFRESH_TOKEN, target_date, stats=stats,
+        )
+        if health_data:
+            steps = health_data.get("steps")
+            sleep_min = health_data.get("sleep_minutes")
+            show = privacy.show_private()
+            parts = []
+            if not show:
+                parts = [f"{len(health_data)} 項目を取得"]
+            if show and steps is not None:
+                parts.append(f"歩数 {steps:,}歩")
+            if show and sleep_min is not None:
+                h, m = divmod(sleep_min, 60)
+                parts.append(f"睡眠 {h}時間{m}分" if m else f"睡眠 {h}時間")
+            print(f"   健康データ: {', '.join(parts)}")
+        else:
+            print("   健康データ: 取得できませんでした（データなしまたはエラー）")
+
+    # 日曜は週間ダイジェスト用に今週の記事一覧を収集
+    week_posts: list[dict] = []
+    if target_date.weekday() == 6:
+        print("📚 日曜のため週間ダイジェスト用の記事を収集中...")
+        week_posts = get_week_posts(target_date - timedelta(days=6), target_date)
+        print(f"   今週の記事: {len(week_posts)} 件")
+
+    # 3. Gemini で記事生成
+    print("\n🤖 Gemini で記事を生成中...")
+    article = format_with_gemini(
+        messages, weather, github_activity, gcal_events,
+        url_summaries, location_names, movie_infos, news_headlines,
+        health_data=health_data,
+        week_posts=week_posts,
+        target_date=target_date,
+        backfilling=backfilling,
+    )
+    title = article["title"]
+    body  = article["body"]
+    print(f"✅  タイトル: {title}")
+
+    # 3.5 反映漏れチェック: 各データ項目に対応する本文の抜粋を Gemini に返させ、
+    #     その抜粋が本文に実在するかを機械的に照合する。漏れがあれば再生成（最大2回）。
+    #     それでも漏れたら記事末尾に追記する。
+    data_items = coverage.build_labeled_items(
+        messages, gcal_events, github_activity,
+        url_summaries, location_names, movie_infos, health_data,
+    )
+    missing = coverage.find_missing(data_items, body, article.get("coverage"))
+    max_retries = 1 if backfilling else 2
+    for retry in range(1, max_retries + 1):
+        if not missing:
+            break
+        print(f"⚠️  {len(missing)} 件が記事に未反映。再生成します ({retry}/{max_retries})...")
+        for x in missing:
+            # ログは公開されるので、本文ではなく種別だけを出す
+            print(f"   - {x.split(':')[0]}")
+        article = format_with_gemini(
+            messages, weather, github_activity, gcal_events,
+            url_summaries, location_names, movie_infos, news_headlines,
+            health_data=health_data,
+            week_posts=week_posts,
+            target_date=target_date,
+            backfilling=backfilling,
+            missing_feedback=missing,
+        )
+        title = article["title"]
+        body  = article["body"]
+        missing = coverage.find_missing(data_items, body, article.get("coverage"))
+    if missing:
+        print(f"⚠️  再生成後も {len(missing)} 件が未反映のため、記事末尾に追記します")
+        # 予定には会社名・個人名が含まれ得るため、原文のままでは公開しない
+        events = [x for x in missing if x.startswith("予定: ")]
+        lines = [x for x in missing if x not in events]
+        if events:
+            lines.append(f"そのほかの予定が{len(events)}件")
+        lis = "".join(f"<li>{html.escape(x)}</li>" for x in lines)
+        body += f"<p><b>そのほかの記録</b></p><ul>{lis}</ul>"
+
+    if backfilling:
+        body = f"<p>{BACKFILL_NOTE}</p>" + body
+
+    # 4. JUGEM に投稿
+    print("\n📝 JUGEM に投稿中...")
+    post_id = post_to_jugem(
+        title, body, post_at=blog_post_datetime(target_date),
+        **({"before_submit": before_submit} if backfilling else {}))
+    blog_url = f"{BLOG_BASE_URL}/?eid={post_id}"
+    print(f"✅  投稿完了！ post_id = {post_id}")
+    print(f"   URL: {blog_url}")
+    save_daily_record(target_date, post_id, article, stats,
+                      location_names, movie_infos, health_data)
+    check_posted_date(post_id, title, target_date)
+
+    # 5. Telegram に通知
+    print("\n📨 Telegram に通知中...")
+    notify_telegram(f"【補完】{target_date} {title}" if backfilling else title, body, blog_url)
+    print("✅  Telegram 通知完了")
+    return post_id
+
+
+# 補完はジョブの制限時間（200分）に収まるよう、起動からこの時間を過ぎていたら行わない
+BACKFILL_START_LIMIT = timedelta(minutes=120)
+BACKFILL_TIME_LIMIT = timedelta(minutes=30)
+
+
+def run_backfill(run_target_date, started) -> None:
+    """記事のない日があれば1日だけ補完する。通常の投稿が成功した後に呼ぶ。"""
+    if not (GIST_ID and GIST_TOKEN):
+        return
+    now = datetime.now(JST)
+    if now - started >= BACKFILL_START_LIMIT:
+        print("  [補完] 残り時間が足りないため、今回は確認しません")
+        return
+    today = now.date()
+    state = backfill.load_state(GIST_ID, GIST_TOKEN)
+
+    def save():
+        backfill.save_state(GIST_ID, GIST_TOKEN, state, today)
+
+    if state is None:
+        state = backfill.new_state(run_target_date)
+        save()
+        print(f"  [補完] {run_target_date} 以降の記事のない日を補完の対象にします")
+        return
+    if state["last_date"] == today.isoformat():
+        print("  [補完] 今日は補完済みのため確認しません")
+        return
+
+    candidates = backfill.candidate_days(state["since"], run_target_date, today)
+    before = json.dumps(state)
+    try:
+        missing = backfill.find_days_without_post(
+            candidates, run_target_date, state, GIST_ID, GIST_TOKEN, BLOG_BASE_URL, time.sleep)
+    except Exception as e:
+        reason = _format_http_error(e)
+        print(f"  [補完] 記事の有無を確認できないため補完しません: {reason}")
+        state["failures"] += 1
+        save()
+        if state["failures"] == backfill.NOTIFY_FAILURES:
+            notify_telegram_error(
+                f"記事のない日の確認に{backfill.NOTIFY_FAILURES}回続けて失敗しました（投稿には影響ありません）: {reason}")
+        return
+    state["failures"] = 0
+
+    notices: list[str] = []
+
+    def unknown_notice(day):
+        return (f"{day} の補完記事を投稿できたか確認できません。二重投稿を避けるため自動では再投稿しません。"
+                "ブログを確認してください")
+
+    def give_up(day, entry, reason):
+        entry["status"] = backfill.GAVE_UP
+        notices.append(f"{day} は記事がありませんが、補完を打ち切りました: {reason}")
+
+    chosen = None
+    for day in missing:
+        entry = state["days"].get(day.isoformat())
+        if entry and entry["status"] == backfill.POSTING:
+            entry["notified"] = True
+            notices.append(unknown_notice(day))
+        elif entry and entry["attempts"] >= backfill.MAX_ATTEMPTS:
+            give_up(day, entry, f"{entry['attempts']}回試行しましたが完了しませんでした")
+        elif chosen is None:
+            chosen = day
+
+    if chosen is None:
+        if json.dumps(state) != before:
+            save()
+    else:
+        entry = state["days"].setdefault(
+            chosen.isoformat(), {"status": backfill.PENDING, "attempts": 0})
+        entry["attempts"] += 1
+        state["last_date"] = today.isoformat()
+        save()  # 記録できなければここで例外になり、補完しない
+    # 保存できてから送る（保存できないまま毎日送り続けないため）
+    for text in notices:
+        notify_telegram_error(text)
+    if chosen is None:
+        return
+
+    print(f"\n🩹 {chosen} の記事がないため補完します（{entry['attempts']} 回目）", flush=True)
+    sent = False
+
+    def before_submit():
+        nonlocal sent
+        entry["status"] = backfill.POSTING
+        save()
+        sent = True
+
+    global _gemini_deadline, _gemini_stop_on_429
+    previous = (_gemini_deadline, _gemini_stop_on_429)
+    _gemini_deadline = datetime.now(JST) + BACKFILL_TIME_LIMIT
+    _gemini_stop_on_429 = True
+    notice = ""
+    try:
+        publish_day(chosen, before_submit)
+        entry["status"] = backfill.POSTED
+    except Exception as e:
+        reason = _format_http_error(e)
+        print(f"  [補完] 失敗: {reason}", flush=True)
+        if sent:
+            # 送信後の失敗は投稿の成否が分からない。posting のまま残して再投稿しない
+            entry["notified"] = True
+            notice = unknown_notice(chosen)
+        else:
+            entry["status"] = backfill.PENDING  # 送信していないことは確実
+            if isinstance(e, backfill.ThinMaterial) or entry["attempts"] >= backfill.MAX_ATTEMPTS:
+                entry["status"] = backfill.GAVE_UP
+                notice = f"{chosen} は記事がありませんが、補完を打ち切りました: {reason}"
+    finally:
+        _gemini_deadline, _gemini_stop_on_429 = previous
+
+    # 保存できないと次回も同じ通知になり得るので、保存できてから送る
+    try:
+        save()
+    except Exception as e:
+        print(f"  [補完] 状態を保存できませんでした: {_format_http_error(e)}")
+        if not sent:
+            return
+    if notice:
+        notify_telegram_error(notice)
+
+
 def main():
     print(f"=== 実行開始: {datetime.now(JST).strftime('%Y-%m-%d %H:%M JST')} ===", flush=True)
 
@@ -1877,7 +2210,7 @@ def main():
         return
 
     # ── 通常モード: 起動から RETRY_WINDOW の間リトライ ──
-    now = datetime.now(JST)
+    now = started = datetime.now(JST)
     # ワークフローの timeout-minutes（200分）より短くし、強制終了される前に
     # 自分で失敗を確定させて Telegram へエラー通知を送れるようにする
     deadline = now + RETRY_WINDOW
@@ -1886,7 +2219,8 @@ def main():
     _gemini_deadline = deadline + timedelta(minutes=15)
     print(f"  投稿締切: {deadline.strftime('%Y-%m-%d %H:%M JST')}", flush=True)
     # リトライ中に 18:00 をまたいでも対象日が変わらないよう、起動時に一度だけ決める
-    run_target_date = resolve_target_date(now, os.environ.get("TARGET_DATE", "").strip())
+    override = os.environ.get("TARGET_DATE", "").strip()
+    run_target_date = resolve_target_date(now, override)
     print(f"  記事の対象日: {run_target_date}", flush=True)
 
     last_error: str = ""
@@ -1903,155 +2237,8 @@ def main():
         print(f"\n--- 試行 {attempt} 回目: {now.strftime('%H:%M JST')} ---", flush=True)
 
         try:
-            stats: dict = {}  # 日次記録用の整形前の値。試行ごとに作り直す
-
-            # 1. Telegram からメモ取得
-            print("📨 Telegram からメッセージを取得中...")
-            messages, url_summaries, location_names, movie_infos, target_date = get_today_messages(
-                run_target_date, stats=stats)
-
-            if messages:
-                print(f"✅  {len(messages)} 件取得")
-                for i, m in enumerate(messages if privacy.show_private() else [], 1):
-                    print(f"   {i}. {m[:60]}{'...' if len(m) > 60 else ''}")
-                if url_summaries:
-                    print(f"   URL: {len(url_summaries)} 件取得")
-                if location_names:
-                    print(f"   位置情報: {len(location_names)} 件取得")
-                if movie_infos:
-                    print(f"   映画: {len(movie_infos)} 件取得")
-            else:
-                print("📰 今日のメモなし。ニュースピックアップ記事を生成します。")
-
-            # 2. 補足情報を収集
-            print("\n🌤️  補足情報を収集中...")
-            weather = get_weather(WEATHER_LOCATION, target_date, stats=stats)
-            if weather:
-                print(f"   天気: {weather}")
-            github_activity = get_github_activity(GITHUB_USERNAME, GH_API_TOKEN, target_date, stats=stats)
-            if github_activity:
-                print(f"   GitHub: {len(github_activity)} 件")
-            gcal_events = get_gcal_events(
-                GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN, target_date, stats=stats)
-            if gcal_events:
-                print(f"   カレンダー: {len(gcal_events)} 件")
-
-            # カレンダーの「映画 〇〇」予定は鑑賞した映画として扱う
-            # （予定一覧からは除外し、TMDB 情報付きで【鑑賞した映画】に載せる）
-            movie_event_pattern = re.compile(r"^(?:\d{1,2}:\d{2}|終日)\s+" + _MOVIE_TITLE_RE)
-            remaining_events: list[str] = []
-            for ev in gcal_events:
-                m = movie_event_pattern.match(ev)
-                title = m.group(1).strip() if m else ""
-                if title and all(title != mi.get("title") for mi in movie_infos):
-                    movie_infos.append(fetch_movie_info(title))
-                    print("   カレンダーから映画を検出"
-                          + (f": {title}" if privacy.show_private() else ""))
-                else:
-                    remaining_events.append(ev)
-            gcal_events = remaining_events
-
-            news_headlines: list[dict] = []
-            if not messages:
-                print("📰 Yahoo!ニュース取得中...")
-                news_headlines = get_news_headlines(5, target_date)
-                print(f"   ニュース: {len(news_headlines)} 件取得")
-
-            # 健康データ（Google Fit / Fitbit Air）
-            health_data: dict = {}
-            if GHEALTH_REFRESH_TOKEN:
-                print("💪 Google Fit から健康データを取得中...")
-                health_data = get_health_data(
-                    GHEALTH_CLIENT_ID, GHEALTH_CLIENT_SECRET,
-                    GHEALTH_REFRESH_TOKEN, target_date, stats=stats,
-                )
-                if health_data:
-                    steps = health_data.get("steps")
-                    sleep_min = health_data.get("sleep_minutes")
-                    show = privacy.show_private()
-                    parts = []
-                    if not show:
-                        parts = [f"{len(health_data)} 項目を取得"]
-                    if show and steps is not None:
-                        parts.append(f"歩数 {steps:,}歩")
-                    if show and sleep_min is not None:
-                        h, m = divmod(sleep_min, 60)
-                        parts.append(f"睡眠 {h}時間{m}分" if m else f"睡眠 {h}時間")
-                    print(f"   健康データ: {', '.join(parts)}")
-                else:
-                    print("   健康データ: 取得できませんでした（データなしまたはエラー）")
-
-            # 日曜は週間ダイジェスト用に今週の記事一覧を収集
-            week_posts: list[dict] = []
-            if target_date.weekday() == 6:
-                print("📚 日曜のため週間ダイジェスト用の記事を収集中...")
-                week_posts = get_week_posts(target_date - timedelta(days=6), target_date)
-                print(f"   今週の記事: {len(week_posts)} 件")
-
-            # 3. Gemini で記事生成
-            print("\n🤖 Gemini で記事を生成中...")
-            article = format_with_gemini(
-                messages, weather, github_activity, gcal_events,
-                url_summaries, location_names, movie_infos, news_headlines,
-                health_data=health_data,
-                week_posts=week_posts,
-                target_date=target_date,
-            )
-            title = article["title"]
-            body  = article["body"]
-            print(f"✅  タイトル: {title}")
-
-            # 3.5 反映漏れチェック: 各データ項目に対応する本文の抜粋を Gemini に返させ、
-            #     その抜粋が本文に実在するかを機械的に照合する。漏れがあれば再生成（最大2回）。
-            #     それでも漏れたら記事末尾に追記する。
-            data_items = coverage.build_labeled_items(
-                messages, gcal_events, github_activity,
-                url_summaries, location_names, movie_infos, health_data,
-            )
-            missing = coverage.find_missing(data_items, body, article.get("coverage"))
-            for retry in range(1, 3):
-                if not missing:
-                    break
-                print(f"⚠️  {len(missing)} 件が記事に未反映。再生成します ({retry}/2)...")
-                for x in missing:
-                    # ログは公開されるので、本文ではなく種別だけを出す
-                    print(f"   - {x.split(':')[0]}")
-                article = format_with_gemini(
-                    messages, weather, github_activity, gcal_events,
-                    url_summaries, location_names, movie_infos, news_headlines,
-                    health_data=health_data,
-                    week_posts=week_posts,
-                    target_date=target_date,
-                    missing_feedback=missing,
-                )
-                title = article["title"]
-                body  = article["body"]
-                missing = coverage.find_missing(data_items, body, article.get("coverage"))
-            if missing:
-                print(f"⚠️  再生成後も {len(missing)} 件が未反映のため、記事末尾に追記します")
-                # 予定には会社名・個人名が含まれ得るため、原文のままでは公開しない
-                events = [x for x in missing if x.startswith("予定: ")]
-                lines = [x for x in missing if x not in events]
-                if events:
-                    lines.append(f"そのほかの予定が{len(events)}件")
-                lis = "".join(f"<li>{html.escape(x)}</li>" for x in lines)
-                body += f"<p><b>そのほかの記録</b></p><ul>{lis}</ul>"
-
-            # 4. JUGEM に投稿
-            print("\n📝 JUGEM に投稿中...")
-            post_id = post_to_jugem(title, body, post_at=blog_post_datetime(target_date))
-            blog_url = f"{BLOG_BASE_URL}/?eid={post_id}"
-            print(f"✅  投稿完了！ post_id = {post_id}")
-            print(f"   URL: {blog_url}")
-            save_daily_record(target_date, post_id, article, stats,
-                              location_names, movie_infos, health_data)
-            check_posted_date(post_id, title, target_date)
-
-            # 5. Telegram に通知
-            print("\n📨 Telegram に通知中...")
-            notify_telegram(title, body, blog_url)
-            print("✅  Telegram 通知完了")
-            return  # 成功: ループ終了
+            publish_day(run_target_date)
+            break  # 成功: ループ終了
 
         except FatalError as e:
             print(f"\n❌ 試行 {attempt} 失敗（再試行しません）: {e}", flush=True)
@@ -2069,6 +2256,16 @@ def main():
 
             print(f"  30分後に再試行します（次回: {next_time.strftime('%H:%M JST')}）...", flush=True)
             time.sleep(30 * 60)
+
+
+    # ── 記事のない日の補完（手動で対象日を指定したときは行わない）──
+    if override:
+        return
+    try:
+        run_backfill(run_target_date, started)
+    except Exception as e:
+        # 通常の投稿は済んでいるので、ここで失敗扱いにしない
+        print(f"  [補完] 中止しました: {_format_http_error(e)}", flush=True)
 
 
 if __name__ == "__main__":
