@@ -1,0 +1,51 @@
+name: Monthly Summary Post
+
+on:
+  schedule:
+    # 毎月1〜4日の 12:23 / 15:23 / 18:23 JST。投稿は月1回だけ（monthly.py が判断する）
+    - cron: "23 3,6,9 1-4 * *"
+  workflow_dispatch:
+    inputs:
+      retry_unknown:
+        description: "投稿結果が不明な前月分を投稿し直す（ブログに記事が無いことを確認してから）"
+        required: false
+        default: false
+        type: boolean
+
+# 日次投稿・収集とは別のグループにする。同じグループだと、待機中の日次投稿を取り消してしまい得る。
+# 並行投稿は、monthly.py が Actions API で実行状況を確かめて避ける
+concurrency:
+  group: monthly-summary-post
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: リポジトリをチェックアウト
+        uses: actions/checkout@v7
+
+      - name: Python をセットアップ
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 月間まとめを投稿
+        env:
+          TELEGRAM_TOKEN:   ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY:   ${{ secrets.GEMINI_API_KEY }}
+          JUGEM_USER:       ${{ secrets.JUGEM_USER }}
+          JUGEM_PASS:       ${{ secrets.JUGEM_PASS }}
+          GIST_ID:          ${{ secrets.GIST_ID }}
+          GIST_TOKEN:       ${{ secrets.GIST_TOKEN }}
+          GH_API_TOKEN:     ${{ github.token }}
+          RETRY_UNKNOWN:    ${{ inputs.retry_unknown || 'false' }}
+          PYTHONUNBUFFERED: "1"
+        run: python monthly.py
