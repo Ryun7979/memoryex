@@ -411,7 +411,12 @@ def run(retry_unknown: bool = False) -> None:
     if not wait_idle():
         _defer(now, "日次投稿または収集が実行中です")
         return
+    # 待っている間に日次投稿・補完が書いた記録も含める
+    days = load_days(post.GIST_ID, post.GIST_TOKEN, start, end)
     if len(days) < MIN_DAYS:
+        if entry:
+            # 投稿結果が不明な月を「見送り」で上書きしない
+            raise RuntimeError(f"{key} の記録が {MIN_DAYS} 日未満のため再投稿しません")
         state["months"][key] = {"status": SKIPPED, "days": len(days)}
         save_state(state)
         post.notify_telegram_error(
@@ -430,10 +435,6 @@ def run(retry_unknown: bool = False) -> None:
             return
         print("  文章なしで投稿します")
 
-    title, body = build_article(days, start, end, text)
-    # 日次記事がある日を記事の日付にし、欠落の検知（カレンダーの記事の有無）を妨げない
-    article_date = max(days)
-
     # ログインできないなら未投稿と分かるので、「投稿中」を記録する前に確かめる
     post.jugem_login()
     idle = wait_idle()
@@ -444,6 +445,12 @@ def run(retry_unknown: bool = False) -> None:
     if now.hour not in OPEN_HOURS:
         _defer(now, "投稿する時間帯の外です")
         return
+
+    # 文章の生成中に書かれた記録も、集計と記事の日付に含める
+    days = load_days(post.GIST_ID, post.GIST_TOKEN, start, end)
+    title, body = build_article(days, start, end, text)
+    # 日次記事がある日を記事の日付にし、欠落の検知（カレンダーの記事の有無）を妨げない
+    article_date = max(days)
 
     entry = {"status": POSTING, "started_at": now.isoformat(timespec="seconds")}
     state["months"][key] = entry

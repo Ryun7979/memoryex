@@ -310,6 +310,56 @@ class RunTest(unittest.TestCase):
         self.gemini.assert_not_called()
         self.error.assert_called_once()
 
+    def busy_once_then_keep(self, n):
+        """1回目の確認では実行中で、待っている間に n 日分の記録が揃う。"""
+        calls = []
+
+        def busy(*a):
+            calls.append(1)
+            if len(calls) == 1:
+                return True
+            self.keep(n)
+            return False
+        self.busy.side_effect = busy
+
+    def test_record_added_while_waiting_is_used(self):
+        self.keep(30)
+        self.now = self.now.replace(day=3)
+        self.busy_once_then_keep(31)
+        monthly.run()
+        self.assertEqual(self.post.call_args[1]["post_at"].date(), DEC[1])
+        self.assertIn("欠測はありません", self.post.call_args[0][1])
+
+    def test_tenth_record_added_while_waiting_posts(self):
+        self.keep(9)
+        self.now = self.now.replace(day=3)
+        self.busy_once_then_keep(10)
+        monthly.run()
+        self.assertEqual(self.entry()["status"], monthly.POSTED)
+
+    def test_record_added_during_generation_is_used(self):
+        self.keep(30)
+        self.now = self.now.replace(day=3)
+
+        def generate(*a, **k):
+            self.keep(31)
+            return '{"intro": "よい月でした", "highlights": []}'
+        self.gemini.side_effect = generate
+        monthly.run()
+        self.assertEqual(self.post.call_args[1]["post_at"].date(), DEC[1])
+        self.assertIn("欠測はありません", self.post.call_args[0][1])
+
+    def test_retry_unknown_is_not_overwritten_by_skip(self):
+        self.keep(9)
+        self.now = self.now.replace(day=3)
+        before = {"version": 1, "months": {"2026-12": {"status": monthly.POSTING, "notified": True}}}
+        self.files[monthly.FILENAME] = copy.deepcopy(before)
+        with self.assertRaises(RuntimeError):
+            monthly.run(retry_unknown=True)
+        self.assertEqual(self.files[monthly.FILENAME], before)
+        self.post.assert_not_called()
+        self.assertEqual(self.events, [])
+
     def test_ten_records_post(self):
         self.keep(10)
         self.now = self.now.replace(day=3)
