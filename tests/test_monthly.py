@@ -166,8 +166,8 @@ class ArticleTest(unittest.TestCase):
                     movies=["A&B"], places=["駅", "駅"])
         title, body = monthly.build_article(
             days, *DEC, {"intro": "<b>月", "highlights": [(DEC[0], "散歩")]})
-        self.assertEqual(title, "2026年12月のまとめ")
-        self.assertTrue(body.startswith("<p>2026年12月の月間まとめです。"))
+        self.assertEqual(title, "2026年12月の月間ダイジェスト")
+        self.assertTrue(body.startswith("<p>2026年12月の月間ダイジェストです（その日の日記とは別の記事です）。"))
         for s in ("31,000歩", "46.50km", "1.50km", "7時間10分", "A&amp;B", "&lt;b&gt;月",
                   "<li>駅</li></ul>", "12/1: 散歩", "欠測はありません"):
             self.assertIn(s, body)
@@ -440,8 +440,8 @@ class RunTest(unittest.TestCase):
 
     def test_verify_reports_wrong_eid_or_date(self):
         for posts in ([], [{"url": "/?eid=77", "title": "別の記事", "date": "2026-12-31"}],
-                      [{"url": "/?eid=77", "title": "2026年12月のまとめ", "date": "2027-01-01"}],
-                      [{"url": "/?eid=777", "title": "2026年12月のまとめ", "date": "2026-12-31"}]):
+                      [{"url": "/?eid=77", "title": "2026年12月の月間ダイジェスト", "date": "2027-01-01"}],
+                      [{"url": "/?eid=777", "title": "2026年12月の月間ダイジェスト", "date": "2026-12-31"}]):
             with self.subTest(posts=posts):
                 self.files.pop(monthly.FILENAME, None)
                 self.error.reset_mock()
