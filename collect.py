@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import gist_store
 import notify
+import privacy
 
 JST = timezone(timedelta(hours=9))
 
@@ -146,7 +147,7 @@ def collect_once(telegram_token: str, chat_id: str, gist_id: str, gist_token: st
     print(f"  取得した更新: {len(updates)} 件 / 新規メモ: {len(new_items)} 件")
     print(f"  保存後のメモ総数: {len(next_state['messages'])} 件")
     print(f"  次回 offset: {state['offset']} -> {next_state['offset']}")
-    for item in new_items:
+    for item in new_items if privacy.show_private() else []:
         preview = item["text"][:40] or "(位置情報)"
         print(f"    + [{item['date']}] {preview}")
 

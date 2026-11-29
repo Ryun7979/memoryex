@@ -18,7 +18,7 @@ on:
         default: "false"
         type: boolean
       debug_mode:
-        description: "DEBUG_MODE: HTTP リクエスト/レスポンスの詳細を出力"
+        description: "DEBUG_MODE: HTTP の詳細を出力（個人データは出さない）"
         required: false
         default: "false"
         type: boolean

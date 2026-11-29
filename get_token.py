@@ -25,7 +25,7 @@ auth_url = (
 )
 
 print("\n======================================================")
-print("以下の URL を、nadaryu@gmail.com でログインしている")
+print("以下の URL を、<あなたのGoogleアカウント> でログインしている")
 print("ブラウザのアドレスバーに貼り付けて開いてください：")
 print()
 print(auth_url)

@@ -60,14 +60,14 @@ def normalize(item, file_date: date, source: str) -> dict | None:
     - "location" は lat/lon が数値のときだけ残す
     """
     if not isinstance(item, dict):
-        _warn(f"{source}: オブジェクトでない要素をスキップ: {item!r}")
+        _warn(f"{source}: オブジェクトでない要素をスキップ: {type(item).__name__}")
         return None
 
     text = item.get("text")
     text = text if isinstance(text, str) else ""
     loc = item.get("location")
     if loc is not None and not _valid_location(loc):
-        _warn(f"{source}: location の形式が不正なため無視: {loc!r}")
+        _warn(f"{source}: location の形式が不正なため無視")
         loc = None
     if not text and loc is None:
         _warn(f"{source}: 本文も位置情報も無い要素をスキップ")

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "DRY_RUN: Gist に書き込まず取得内容だけ表示"
+        description: "DRY_RUN: Gist に書き込まず件数だけ表示"
         required: false
         default: false
         type: boolean

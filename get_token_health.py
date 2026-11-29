@@ -9,7 +9,7 @@ Fitbit Air のデータは Google Health アプリ経由で同期される。
 【事前確認】
   Google Cloud Console > APIとサービス > ライブラリ で
   「Google Health API」が有効になっていること。
-  OAuth 同意画面のテストユーザーに nadaryu@gmail.com が追加済みであること。
+  OAuth 同意画面のテストユーザーに <あなたのGoogleアカウント> が追加済みであること。
   （カレンダーと同じプロジェクト・クライアントIDを使用可能）
 """
 import urllib.parse
@@ -39,7 +39,7 @@ auth_url = (
 )
 
 print("\n======================================================")
-print("以下の URL を、nadaryu@gmail.com でログインしている")
+print("以下の URL を、<あなたのGoogleアカウント> でログインしている")
 print("ブラウザのアドレスバーに貼り付けて開いてください：")
 print()
 print(auth_url)

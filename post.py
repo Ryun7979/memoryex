@@ -21,6 +21,7 @@ import collect
 import coverage
 import inbox
 import notify
+import privacy
 
 # ── 設定 ────────────────────────────────────────────────
 TELEGRAM_TOKEN   = os.environ["TELEGRAM_TOKEN"]
@@ -310,7 +311,7 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
             cal_items = json.loads(res.read()).get("items", [])
         calendar_ids = [c["id"] for c in cal_items
                         if c.get("accessRole") in ("owner", "writer")]
-        if DEBUG:
+        if privacy.show_private():
             for c in cal_items:
                 mark = "○" if c.get("accessRole") in ("owner", "writer") else "×"
                 print(f"  [DEBUG] カレンダー {mark} {c.get('summary')} ({c.get('accessRole')})")
@@ -334,7 +335,7 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
 
     # 全カレンダーの予定を集めて時刻順に並べる（終日予定は先頭）
     collected: list[tuple[str, str]] = []
-    for cal_id in calendar_ids:
+    for cal_no, cal_id in enumerate(calendar_ids, 1):
         try:
             req = urllib.request.Request(
                 f"https://www.googleapis.com/calendar/v3/calendars/"
@@ -344,7 +345,7 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
             with urllib.request.urlopen(req, timeout=10) as res:
                 items = json.loads(res.read()).get("items", [])
         except Exception as e:
-            print(f"  [WARN] Google Calendar イベント取得失敗 ({cal_id}): {e}")
+            print(f"  [WARN] Google Calendar イベント取得失敗（{cal_no} 件目）: {e}")
             continue
         for item in items:
             if item.get("status") == "cancelled":
@@ -408,7 +409,7 @@ def fetch_url_summary(url: str) -> dict:
         description = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()[:200] if m else ""
         return {"url": url, "title": title, "description": description}
     except Exception as e:
-        if DEBUG:
+        if privacy.show_private():
             print(f"  [DEBUG] URL取得失敗 {url}: {e}")
         return {"url": url, "title": "", "description": ""}
 
@@ -452,7 +453,7 @@ def fetch_movie_info(title: str) -> dict:
             "overview": overview,
         }
     except Exception as e:
-        if DEBUG:
+        if privacy.show_private():
             print(f"  [DEBUG] TMDB取得失敗 '{title}': {e}")
         return {"title": title}
 
@@ -484,7 +485,7 @@ def reverse_geocode(lat: float, lon: float) -> str:
         parts = [p for p in [name, suburb, city] if p]
         return "、".join(parts) if parts else data.get("display_name", "")[:50]
     except Exception as e:
-        if DEBUG:
+        if privacy.show_private():
             print(f"  [DEBUG] 逆ジオコーディング失敗: {e}")
         return ""
 
@@ -584,7 +585,7 @@ def _health_rollup(access_token: str, data_type: str, start_date, end_date) -> l
     )
     with urllib.request.urlopen(req, timeout=10) as res:
         data = json.loads(res.read())
-    if DEBUG:
+    if privacy.show_private():
         print(f"  [DEBUG] {data_type} レスポンス: {json.dumps(data, ensure_ascii=False)[:300]}")
     return data.get("rollupDataPoints") or data.get("dataPoints") or []
 
@@ -672,7 +673,7 @@ def _fetch_exercises(auth_header: dict, target_date) -> list[str]:
         )
         with urllib.request.urlopen(req, timeout=10) as res:
             data = json.loads(res.read())
-        if DEBUG:
+        if privacy.show_private():
             print(f"  [DEBUG] 運動レスポンス: {json.dumps(data, ensure_ascii=False)[:300]}")
         points.extend(data.get("dataPoints", []))
         page_token = data.get("nextPageToken") or ""
@@ -754,7 +755,7 @@ def get_health_data(client_id: str, client_secret: str, refresh_token: str, targ
                 prev_values.append(val)
         if prev_values:
             result["steps_week_avg"] = int(sum(prev_values) / len(prev_values))
-        if DEBUG and "steps" in result:
+        if privacy.show_private() and "steps" in result:
             avg_note = f"（直近7日平均 {result['steps_week_avg']:,} 歩）" if "steps_week_avg" in result else ""
             print(f"  [DEBUG] Google Health 歩数: {result['steps']:,} 歩{avg_note}")
     except Exception as e:
@@ -811,7 +812,7 @@ def get_health_data(client_id: str, client_secret: str, refresh_token: str, targ
         )
         with urllib.request.urlopen(req, timeout=10) as res:
             data = json.loads(res.read())
-        if DEBUG:
+        if privacy.show_private():
             print(f"  [DEBUG] 睡眠レスポンス: {json.dumps(data, ensure_ascii=False)[:500]}")
         sleep_sec = 0
         for pt in data.get("dataPoints", []):
@@ -823,7 +824,7 @@ def get_health_data(client_id: str, client_secret: str, refresh_token: str, targ
                     sleep_sec += max(0, (e - s).total_seconds())
         if sleep_sec > 0:
             result["sleep_minutes"] = int(sleep_sec / 60)
-            if DEBUG:
+            if privacy.show_private():
                 h, m = divmod(result["sleep_minutes"], 60)
                 print(f"  [DEBUG] Google Health 睡眠: {h}時間{m}分")
     except Exception as e:
@@ -999,7 +1000,7 @@ def get_today_messages(target_date=None):
         summary = fetch_url_summary(u)
         if summary["title"] or summary["description"]:
             url_summaries.append(summary)
-            if DEBUG:
+            if privacy.show_private():
                 print(f"  [DEBUG] URL取得: {summary['title']} - {u}")
 
     # 位置情報を逆ジオコーディング
@@ -1008,7 +1009,7 @@ def get_today_messages(target_date=None):
         name = reverse_geocode(loc["lat"], loc["lon"])
         if name:
             location_names.append(name)
-            if DEBUG:
+            if privacy.show_private():
                 print(f"  [DEBUG] 位置情報: {name} ({loc['lat']}, {loc['lon']})")
 
     # 映画情報を TMDB から取得（最大3件）
@@ -1016,7 +1017,7 @@ def get_today_messages(target_date=None):
     for t in found_movies[:3]:
         info = fetch_movie_info(t)
         movie_infos.append(info)
-        if DEBUG:
+        if privacy.show_private():
             print(f"  [DEBUG] 映画: {info}")
 
     return messages, url_summaries, location_names, movie_infos, target_date
@@ -1542,7 +1543,8 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
             if DEBUG:
                 print(f"  [DEBUG]   → final: {res.geturl()}")
                 print(f"  [DEBUG]   → Content-Type: {ct}")
-                print(f"  [DEBUG]   → body[:500]: {text[:500]!r}")
+                if privacy.show_private():
+                    print(f"  [DEBUG]   → body[:500]: {text[:500]!r}")
             return text, res.geturl()
 
     # ── 記事投稿フォームを取得（rich view: csrf_token が含まれる）──
@@ -1572,7 +1574,7 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
     qs.pop('view', None)
     form_action = parsed._replace(query=urllib.parse.urlencode(qs, doseq=True)).geturl()
 
-    if DEBUG:
+    if privacy.show_private():
         print(f"  [DEBUG] form_action={form_action!r}")
         print(f"  [DEBUG] form_encoding={form_encoding}")
 
@@ -1606,7 +1608,7 @@ def post_to_jugem(title: str, body: str, post_at=None) -> str:
             sel_m = re.search(r'<option[^>]+value=["\']([^"\']*)["\']', sel_body, re.IGNORECASE)
         selects[sel_name] = sel_m.group(1) if sel_m else ""
 
-    if DEBUG:
+    if privacy.show_private():
         print(f"  [DEBUG] hidden: {hidden}")
         print(f"  [DEBUG] selects: {selects}")
 
@@ -1817,8 +1819,8 @@ def main():
             messages, url_summaries, location_names, movie_infos, target_date = get_today_messages(run_target_date)
 
             if messages:
-                print(f"✅  {len(messages)} 件取得:")
-                for i, m in enumerate(messages, 1):
+                print(f"✅  {len(messages)} 件取得")
+                for i, m in enumerate(messages if privacy.show_private() else [], 1):
                     print(f"   {i}. {m[:60]}{'...' if len(m) > 60 else ''}")
                 if url_summaries:
                     print(f"   URL: {len(url_summaries)} 件取得")
@@ -1850,7 +1852,8 @@ def main():
                 title = m.group(1).strip() if m else ""
                 if title and all(title != mi.get("title") for mi in movie_infos):
                     movie_infos.append(fetch_movie_info(title))
-                    print(f"   カレンダーから映画を検出: {title}")
+                    print("   カレンダーから映画を検出"
+                          + (f": {title}" if privacy.show_private() else ""))
                 else:
                     remaining_events.append(ev)
             gcal_events = remaining_events
@@ -1872,10 +1875,13 @@ def main():
                 if health_data:
                     steps = health_data.get("steps")
                     sleep_min = health_data.get("sleep_minutes")
+                    show = privacy.show_private()
                     parts = []
-                    if steps is not None:
+                    if not show:
+                        parts = [f"{len(health_data)} 項目を取得"]
+                    if show and steps is not None:
                         parts.append(f"歩数 {steps:,}歩")
-                    if sleep_min is not None:
+                    if show and sleep_min is not None:
                         h, m = divmod(sleep_min, 60)
                         parts.append(f"睡眠 {h}時間{m}分" if m else f"睡眠 {h}時間")
                     print(f"   健康データ: {', '.join(parts)}")
