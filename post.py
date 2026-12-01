@@ -321,7 +321,7 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
         with urllib.request.urlopen(req, timeout=10) as res:
             access_token = json.loads(res.read())["access_token"]
     except Exception as e:
-        print(f"  [WARN] Google Calendar トークン取得失敗: {e}")
+        print(f"  [WARN] Google Calendar トークン取得失敗: {_gcal_error_reason(e)}")
         return []
 
     # カレンダー一覧を取得し、自分が書き込めるもの（owner/writer）を全て対象にする
@@ -341,7 +341,7 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
                 mark = "○" if c.get("accessRole") in ("owner", "writer") else "×"
                 print(f"  [DEBUG] カレンダー {mark} {c.get('summary')} ({c.get('accessRole')})")
     except Exception as e:
-        print(f"  [WARN] カレンダー一覧取得失敗（primary のみ使用）: {e}")
+        print(f"  [WARN] カレンダー一覧取得失敗（primary のみ使用）: {_gcal_error_reason(e)}")
         calendar_ids = []
         stats = None
     if not calendar_ids:
@@ -371,7 +371,7 @@ def get_gcal_events(client_id: str, client_secret: str, refresh_token: str, targ
             with urllib.request.urlopen(req, timeout=10) as res:
                 items = json.loads(res.read()).get("items", [])
         except Exception as e:
-            print(f"  [WARN] Google Calendar イベント取得失敗（{cal_no} 件目）: {e}")
+            print(f"  [WARN] Google Calendar イベント取得失敗（{cal_no} 件目）: {_gcal_error_reason(e)}")
             stats = None
             continue
         for item in items:
@@ -568,6 +568,29 @@ def _format_http_error(e: Exception) -> str:
     # TimeoutError() など str() が空になる例外でも原因が分かるよう、型名を必ず付ける
     msg = str(e)
     return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+
+
+def _gcal_error_reason(e: Exception) -> str:
+    """Google API の失敗を、状態コードと理由コードだけの文字列にする。
+
+    ログは公開されるため、プロジェクト番号などを含み得る応答の本文は出さない。
+    """
+    if not isinstance(e, urllib.error.HTTPError):
+        return type(e).__name__
+    try:
+        error = json.loads(e.read())["error"]
+        if isinstance(error, dict):
+            candidates = [item.get("reason") for key in ("details", "errors")
+                          for item in (error.get(key) or []) if isinstance(item, dict)]
+            candidates.append(error.get("status"))
+        else:
+            candidates = [error]
+        for c in candidates:
+            if isinstance(c, str) and re.fullmatch(r"[A-Za-z_]+", c):
+                return f"{e.code} {c}"
+    except Exception:
+        pass
+    return str(e.code)
 
 
 def _civil_datetime(d, hours=0, minutes=0, seconds=0) -> dict:
@@ -1879,6 +1902,27 @@ def save_daily_record(target_date, post_id: str, article: dict, stats: dict,
 BACKFILL_NOTE = "この記事は、後日あらためてまとめたものです。"
 
 
+def gcal_failed(stats: dict) -> bool:
+    """カレンダーを全部または一部読めなかったか。未設定なら失敗とみなさない。"""
+    return (all([GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN])
+            and "event_count" not in stats)
+
+
+def notify_gcal_failure(target_date, stats: dict) -> None:
+    """カレンダーを読めなかったことを知らせる。
+
+    投稿は済んでいるので、失敗しても例外を出さない（出すと再試行で二重投稿になる）。
+    """
+    if not gcal_failed(stats):
+        return
+    try:
+        notify_telegram_error(
+            f"記事は投稿済みですが、{target_date} のカレンダーの予定を全部または一部取得できませんでした。"
+            "原因は Actions のログを確認してください")
+    except Exception as e:
+        print(f"  [WARN] カレンダー取得失敗の通知に失敗: {type(e).__name__}")
+
+
 def ensure_material(stats: dict, messages, gcal_events, github_activity,
                     location_names, movie_infos) -> None:
     """補完記事の材料があるかを確かめる。天気・健康データだけでは記事にしない。
@@ -1888,7 +1932,7 @@ def ensure_material(stats: dict, messages, gcal_events, github_activity,
     if any((messages, gcal_events, github_activity, location_names, movie_infos)):
         return
     unknown = (
-        (all([GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN]) and "event_count" not in stats)
+        gcal_failed(stats)
         or (GITHUB_USERNAME and "github_count" not in stats)
         or stats.get("location_count") != 0
     )
@@ -2065,6 +2109,7 @@ def publish_day(run_target_date, before_submit=None) -> str:
     print("\n📨 Telegram に通知中...")
     notify_telegram(f"【補完】{target_date} {title}" if backfilling else title, body, blog_url)
     print("✅  Telegram 通知完了")
+    notify_gcal_failure(target_date, stats)
     return post_id
 
 
