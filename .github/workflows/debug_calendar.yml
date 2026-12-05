@@ -1,0 +1,46 @@
+# 一時的な調査用: 補完処理の月別カレンダー取得が Actions からだけ 404 になる原因を調べる。
+# 原因が分かったら削除する。秘密情報は使わず、公開ページだけを取得する。
+name: Debug Calendar Fetch
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: curl で各ページを取得（robots.txt の Crawl-delay に合わせ 10 秒間隔）
+        run: |
+          base="https://nadaryu.jugem.cc"
+          browser="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
+          check() {  # $1=説明 $2=URL $3=User-Agent
+            code=$(curl -sS -A "$3" -o body.html -w "%{http_code}" "$2")
+            title=$(grep -io "<title>[^<]*" body.html | head -1 | iconv -f EUC-JP -t UTF-8 2>/dev/null)
+            echo "$1 | $code | $(wc -c < body.html) bytes | $title"
+            sleep 10
+          }
+          check "month=202611 UA=memoryex" "$base/?month=202611" "memoryex/1.0"
+          check "month=202611 UA=browser " "$base/?month=202611" "$browser"
+          check "month=202612 UA=memoryex" "$base/?month=202612" "memoryex/1.0"
+          check "top          UA=memoryex" "$base/"              "memoryex/1.0"
+          check "rss          UA=memoryex" "$base/?mode=rss"     "memoryex/1.0"
+          check "eid=3876     UA=memoryex" "$base/?eid=3876"     "memoryex/1.0"
+
+      - name: 本番と同じ関数で取得
+        run: |
+          python -c "
+          import time, backfill
+          for y, m in [(2026, 11), (2026, 12)]:
+              time.sleep(10)
+              try:
+                  print(y, m, sorted(d.day for d in backfill.fetch_calendar('https://nadaryu.jugem.cc', y, m)))
+              except Exception as e:
+                  print(y, m, 'ERR', type(e).__name__, e)
+          "
