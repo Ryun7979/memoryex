@@ -1,6 +1,5 @@
 """記事のない日の検知と補完のテスト。ネットワークには接続しない。"""
 
-import calendar
 import copy
 import io
 import os
@@ -23,53 +22,45 @@ TARGET = date(2026, 12, 9)
 MISSING = date(2026, 12, 5)
 
 
-def page(year, month, posted):
-    """JUGEM のカレンダーと同じ構造の HTML。"""
-    first, last = calendar.monthrange(year, month)
-    cells = ["&nbsp;"] * ((first + 1) % 7)
-    cells += [f'<a href="./?day={year}{month:02d}{n:02d}">{n}</a>' if n in posted else str(n)
-              for n in range(1, last + 1)]
-    cells += ["&nbsp;"] * (-len(cells) % 7)
-    prev = date(year, month, 1) - timedelta(days=1)
-    nxt = date(year, month, last) + timedelta(days=1)
-    head = "".join(f'<td class="cell" style="color:#000">{c}</td>' for c in "SMTWTFS")
-    body = "".join(f'<td class="cell">{c}</td>' for c in cells)
-    return (f'<a href="./?day=20200101">x</a><div class="calendar">\n<table><tr>{head}</tr></table>'
-            f'<table><tr>{body}</tr><tr><td colspan="7"><div style="text-align: center;" '
-            f'class="calendar_month"><a href="./?month={prev:%Y%m}">&lt;&lt;</a> '
-            f'{calendar.month_name[month]} {year} <a href="./?month={nxt:%Y%m}">&gt;&gt;</a></div>'
-            f'</td></tr></table></div><a href="./?month=202001">x</a>')
+def feed(posted):
+    """JUGEM の RSS（RSS 1.0）と同じ構造。新しい記事から並ぶ。"""
+    items = "".join(
+        f'<item rdf:about="https://example.jugem.cc/?eid={i}"><title>t{i}</title>'
+        f'<link>https://example.jugem.cc/?eid={i}</link>'
+        f'<dc:date>{d.isoformat()}T23:59:00+09:00</dc:date></item>'
+        for i, d in enumerate(sorted(posted, reverse=True)))
+    return ('<?xml version="1.0" encoding="utf-8"?><rdf:RDF '
+            'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>b</title></channel>'
+            f'{items}</rdf:RDF>')
 
 
-class ParseCalendarTest(unittest.TestCase):
-    def test_各月を読める(self):
-        for y, m in ((2026, 11), (2026, 12), (2027, 1), (2027, 2), (2028, 2)):
-            self.assertEqual(backfill.parse_calendar(page(y, m, {1, 15}), y, m),
-                             {date(y, m, 1), date(y, m, 15)})
+class ParseRssTest(unittest.TestCase):
+    def test_記事のある日を読める(self):
+        days = {date(2026, 11, 30), date(2026, 12, 2)}
+        self.assertEqual(backfill.parse_rss(feed(days).encode()), days)
 
-    def test_構造が変わったら例外(self):
-        ok = page(2026, 12, {1, 2})
+    def test_日本時間の日付にする(self):
+        xml = feed({date(2026, 12, 2)}).replace("2026-12-02T23:59:00+09:00", "2026-12-02T15:30:00+00:00")
+        self.assertEqual(backfill.parse_rss(xml.encode()), {date(2026, 12, 3)})
+
+    def test_読めなければ例外(self):
+        ok = feed({date(2026, 12, 1), date(2026, 12, 2)})
         broken = {
             "空": "", "エラーページ": "<html>maintenance</html>",
-            "別の月": page(2026, 11, {1, 2}),
-            "記事が1件もない": page(2026, 12, set()),
-            "日付が足りない": ok.replace('<td class="cell">31</td>', ""),
-            "日付の重複": ok.replace('<td class="cell">31</td>', '<td class="cell">30</td>'),
-            "リンクの形が違う": ok.replace("?day=202612", "archive/202612"),
-            "リンク先の日が違う": ok.replace("day=20261202", "day=20261203"),
-            "知らないセル": ok.replace('<td class="cell">31</td>', '<td class="cell"><b>31</b></td>'),
-            "見出しがない": ok.replace("December 2026", ""),
-            "class が違う": ok.replace('class="calendar"', 'class="cal"'),
+            "記事が1件もない": feed(set()),
+            "日付がない": ok.replace("<dc:date>2026-12-01T23:59:00+09:00</dc:date>", ""),
+            "日付の形が違う": ok.replace("2026-12-01T23:59:00+09:00", "Tue, 01 Dec 2026"),
+            "時差がない": ok.replace("2026-12-01T23:59:00+09:00", "2026-12-01T23:59:00"),
             "途中で切れた": ok[:len(ok) // 2],
-            "2つある": ok + ok,
         }
-        for name, html in broken.items():
-            with self.subTest(name), self.assertRaises(RuntimeError):
-                backfill.parse_calendar(html, 2026, 12)
+        for name, xml in broken.items():
+            with self.subTest(name), self.assertRaises(Exception):
+                backfill.parse_rss(xml.encode())
 
 
 class FakeWorld(unittest.TestCase):
-    """Gist・公開カレンダー・投稿を偽物にして run_backfill を動かす。"""
+    """Gist・ブログの RSS・投稿を偽物にして run_backfill を動かす。"""
 
     def setUp(self):
         self.files = {"memoryex-backfill.json": self.state()}
@@ -114,14 +105,13 @@ class FakeWorld(unittest.TestCase):
         self.urls.append(req.full_url)
         self.assertTrue(self.sleeps and self.sleeps[-1] >= 10)
         self.assertEqual(len(self.sleeps), len(self.urls))
-        y, m = int(req.full_url[-6:-2]), int(req.full_url[-2:])
-        html = self.page(y, m)
+        self.assertTrue(req.full_url.endswith("/?mode=rss"))
         res = MagicMock()
-        res.__enter__.return_value.read.return_value = html.encode("euc-jp")
+        res.__enter__.return_value.read.return_value = self.page().encode()
         return res
 
-    def page(self, y, m):
-        return page(y, m, {d.day for d in self.posted if (d.year, d.month) == (y, m)})
+    def page(self):
+        return feed(self.posted)
 
     def run_it(self, now=NOW, target=TARGET, started=None):
         fake_dt = MagicMock(wraps=datetime)
@@ -157,25 +147,25 @@ class DetectTest(FakeWorld):
         self.run_it()
         self.assertEqual(self.publish.call_count, 1)
 
-    def test_全日に記録があればカレンダーを読まない(self):
+    def test_全日に記録があればRSSを読まない(self):
         self.record([MISSING])
         self.run_it()
         self.assertEqual(self.urls, [])
         self.not_published()
 
-    def test_記録がなくてもカレンダーにあれば欠落としない(self):
+    def test_記録がなくてもRSSにあれば欠落としない(self):
         self.posted.add(MISSING)
         self.run_it()
         self.not_published()
         self.assertIsNone(self.entry())
 
-    def test_月をまたいで2件だけ読む(self):
+    def test_月をまたいでもRSSを1回だけ読む(self):
         day = date(2026, 11, 29)
         self.record([MISSING])
         del self.files["memoryex-daily-2026-11.json"]["days"][day.isoformat()]
         self.posted.discard(day)
         self.run_it()
-        self.assertEqual([u[-6:] for u in self.urls], ["202611", "202612"])
+        self.assertEqual(len(self.urls), 1)
         self.assertEqual(self.publish.call_args.args[0], day)
 
     def test_年をまたぐ(self):
@@ -210,20 +200,18 @@ class DetectTest(FakeWorld):
         self.assertEqual(self.files["memoryex-backfill.json"]["failures"], 1)
         self.notify.assert_not_called()
 
-    def test_カレンダーの取得失敗なら補完しない(self):
+    def test_RSSの取得失敗なら補完しない(self):
         self.page = MagicMock(side_effect=OSError("down"))
         self.run_it()
         self.failed()
 
-    def test_カレンダーの構造が変わったら補完しない(self):
-        self.page = lambda y, m: page(y, m, {1, 9}).replace("?day=", "day/")
+    def test_RSSの構造が変わったら補完しない(self):
+        self.page = lambda: "<html></html>"
         self.run_it()
         self.failed()
 
-    def test_月またぎの片方だけ読めないときも補完しない(self):
-        del self.files["memoryex-daily-2026-11.json"]["days"]["2026-11-29"]
-        good = self.page
-        self.page = lambda y, m: good(y, m) if m == 11 else "<html></html>"
+    def test_RSSが候補の日まで届いていなければ補完しない(self):
+        self.posted = {d for d in self.posted if d > MISSING}
         self.run_it()
         self.failed()
 

@@ -9,9 +9,9 @@ status:
   gave_up  打ち切り
 """
 
-import re
 import urllib.request
-from datetime import date, timedelta
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta, timezone
 
 import daily_record
 import gist_store
@@ -25,8 +25,7 @@ NOTIFY_FAILURES = 3   # 確認の失敗がこの回数続いたら1度だけ通�
 
 PENDING, POSTING, POSTED, GAVE_UP = "pending", "posting", "posted", "gave_up"
 _STATUSES = (PENDING, POSTING, POSTED, GAVE_UP)
-_MONTHS = ("January", "February", "March", "April", "May", "June", "July",
-           "August", "September", "October", "November", "December")
+JST = timezone(timedelta(hours=9))
 
 
 class ThinMaterial(RuntimeError):
@@ -77,50 +76,33 @@ def candidate_days(since: str, target_date, today) -> list:
 
 # ── 検知 ────────────────────────────────────────────────
 
-def parse_calendar(page: str, year: int, month: int) -> set:
-    """ブログのカレンダーから、記事のある日を返す。
+def parse_rss(raw: bytes) -> set:
+    """ブログの RSS から、記事のある日（JST）を返す。
 
-    想定した構造（月の見出し、前後の月へのリンク、1日から月末までの全日付）と
-    完全に一致しなければ例外にする。リンクが無いだけで欠落とみなさないため。
+    記事が1件もない、または日付を読めない記事が1件でもあれば例外にする。
+    読めなかった記事の日を欠落と取り違えないため。
     """
-    error = RuntimeError(f"ブログのカレンダー（{year}-{month:02d}）が想定した構造ではありません")
-    blocks = re.findall(r'<div class="calendar">(.*?)<div[^>]*class="calendar_month">(.*?)</div>',
-                        page, re.DOTALL)
-    if len(blocks) != 1:
-        raise error
-    body, footer = blocks[0]
-    first = date(year, month, 1)
-    prev_month = first - timedelta(days=1)
-    next_month = (first + timedelta(days=31)).replace(day=1)
-    title = re.sub(r"&\w+;|\s+", " ", re.sub(r"<[^>]+>", "", footer)).strip()
-    if (title != f"{_MONTHS[month - 1]} {year}"
-            or re.findall(r"month=(\d{6})(?!\d)", footer)
-            != [f"{prev_month:%Y%m}", f"{next_month:%Y%m}"]):
-        raise error
-
-    days, posted = [], set()
-    for cell in re.findall(r"<td\b[^>]*>(.*?)</td>", body, re.DOTALL):
-        link = re.fullmatch(r'\s*<a\s[^>]*href="[^"]*[?&]day=(\d{8})"[^>]*>\s*(\d{1,2})\s*</a>\s*', cell)
-        if link:
-            n = int(link.group(2))
-            if link.group(1) != f"{year}{month:02d}{n:02d}":
-                raise error
-            posted.add(n)
-            days.append(n)
-        elif re.fullmatch(r"\s*\d{1,2}\s*", cell):
-            days.append(int(cell))
-        elif cell.strip() not in ("", "&nbsp;", "S", "M", "T", "W", "F"):
-            raise error
-    if days != list(range(1, (next_month - first).days + 1)) or not posted:
-        raise error
-    return {date(year, month, n) for n in posted}
+    items = ET.fromstring(raw).findall(".//{*}item")
+    if not items:
+        raise RuntimeError("ブログの RSS に記事がありません")
+    days = set()
+    for item in items:
+        text = (item.findtext("{http://purl.org/dc/elements/1.1/}date") or "").strip()
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            dt = None
+        if dt is None or dt.tzinfo is None:
+            raise RuntimeError(f"ブログの RSS の記事の日付を読めません: {text!r}")
+        days.add(dt.astimezone(JST).date())
+    return days
 
 
-def fetch_calendar(base_url: str, year: int, month: int) -> set:
-    req = urllib.request.Request(f"{base_url}/?month={year}{month:02d}",
-                                 headers={"User-Agent": "memoryex/1.0"})
+def fetch_rss(base_url: str) -> set:
+    # 月別ページ（?month=）は GitHub Actions からだと 404 になるため RSS を使う
+    req = urllib.request.Request(f"{base_url}/?mode=rss", headers={"User-Agent": "memoryex/1.0"})
     with urllib.request.urlopen(req, timeout=20) as res:
-        return parse_calendar(res.read().decode("euc-jp", errors="replace"), year, month)
+        return parse_rss(res.read())
 
 
 def _months(days) -> list:
@@ -140,7 +122,7 @@ def recorded_days(gist_id: str, token: str, days) -> set:
 
 
 def find_days_without_post(candidates, target_date, state, gist_id, token, base_url, sleep) -> list:
-    """記事がないと、日次記録とカレンダーの両方で確かめられた日を古い順に返す。
+    """記事がないと、日次記録とブログの RSS の両方で確かめられた日を古い順に返す。
 
     どちらかを確認できなければ例外。たった今投稿した target_date が両方に載っていることも
     条件にし、保存の失敗や反映の遅れを欠落と取り違えないようにする。
@@ -167,11 +149,12 @@ def find_days_without_post(candidates, target_date, state, gist_id, token, base_
     left = [d for d in candidates if d not in recorded and is_open(d)]
     if not left:
         return []
-    calendar = set()
-    for year, month in _months([*left, target_date]):
-        sleep(10)  # robots.txt の Crawl-delay
-        calendar |= fetch_calendar(base_url, year, month)
-    if target_date not in calendar:
-        raise RuntimeError(f"今回の対象日 {target_date} がカレンダーに反映されていません")
-    settle(left, calendar)
-    return [d for d in left if d not in calendar]
+    sleep(10)  # robots.txt の Crawl-delay
+    feed = fetch_rss(base_url)
+    if target_date not in feed:
+        raise RuntimeError(f"今回の対象日 {target_date} がブログの RSS に反映されていません")
+    # RSS は新しい記事から一定件数だけ。最も古い候補日まで届いていなければ、載っていない日を欠落と判断できない
+    if min(feed) > left[0]:
+        raise RuntimeError(f"ブログの RSS が {left[0]} まで届いていません（最も古い記事は {min(feed)}）")
+    settle(left, feed)
+    return [d for d in left if d not in feed]
