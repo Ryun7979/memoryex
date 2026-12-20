@@ -34,7 +34,11 @@ JUGEM_PASS       = os.environ["JUGEM_PASS"]
 
 JST              = timezone(timedelta(hours=9))
 BLOG_BASE_URL    = "https://nadaryu.jugem.cc"
-GEMINI_MODELS    = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-2.5-flash"]
+GEMINI_MODELS    = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+# 1回の応答を待つ上限。混雑時は60秒を超えることがあり、短いと見切った分だけ無料枠を浪費する
+GEMINI_TIMEOUT_SEC = 180
+# 応答なし・通信エラー時に同じモデルを試す回数。見切ったリクエストも無料枠を消費するため少なくする
+GEMINI_TIMEOUT_ATTEMPTS = 2
 DEBUG            = os.environ.get("DEBUG_MODE", "").lower() in ("1", "true", "yes")
 
 WEATHER_LOCATION   = os.environ.get("WEATHER_LOCATION", "")
@@ -1177,11 +1181,12 @@ def _call_gemini(prompt: str, effort: str = "high") -> str:
             method="POST"
         )
         print(f"  Gemini モデル: {model}")
+        timeouts = 0
         for attempt in range(5):
             if _gemini_deadline and datetime.now(JST) >= _gemini_deadline:
                 raise FatalError(f"Gemini の応答待ちで制限時間を超えました。最後のエラー: {last_error}")
             try:
-                raw = _urlopen_with_deadline(req, deadline_sec=60)
+                raw = _urlopen_with_deadline(req, deadline_sec=GEMINI_TIMEOUT_SEC)
                 data = json.loads(raw)
                 cand = (data.get("candidates") or [{}])[0]
                 parts = (cand.get("content") or {}).get("parts") or []
@@ -1212,9 +1217,10 @@ def _call_gemini(prompt: str, effort: str = "high") -> str:
                 break
             except (TimeoutError, urllib.error.URLError, ConnectionError) as e:
                 permanent = False
-                if attempt < 4:
-                    wait = 30 * (attempt + 1)  # 30, 60, 90, 120 秒
-                    print(f"  Gemini 応答なし/通信エラー ({e})。{wait}秒待機後リトライ ({attempt+1}/4)...")
+                timeouts += 1
+                if timeouts < GEMINI_TIMEOUT_ATTEMPTS and attempt < 4:
+                    wait = 30
+                    print(f"  Gemini 応答なし/通信エラー ({e})。{wait}秒待機後リトライ...")
                     time.sleep(wait)
                     continue
                 last_error = RuntimeError(f"Gemini API 呼び出し失敗: {e}")

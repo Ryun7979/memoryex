@@ -132,6 +132,21 @@ class GeminiTest(unittest.TestCase):
                 post._call_gemini("p")
         self.assertNotIsInstance(cm.exception, post.FatalError)
 
+    def test_timeouts_switch_model_before_burning_quota(self):
+        models = []
+
+        def call(req, deadline_sec):
+            models.append(req.full_url.split("/models/")[1].split(":")[0])
+            if models[-1] == post.GEMINI_MODELS[-1]:
+                return gemini_raw("ok")
+            raise TimeoutError("応答なし")
+
+        with patch.object(post, "_gemini_deadline", None), patch.object(post.time, "sleep"), \
+             patch.object(post, "_urlopen_with_deadline", side_effect=call):
+            self.assertEqual(post._call_gemini("p"), "ok")
+        for model in post.GEMINI_MODELS[:-1]:
+            self.assertEqual(models.count(model), post.GEMINI_TIMEOUT_ATTEMPTS)
+
     def test_stops_waiting_past_deadline(self):
         with patch.object(post, "_gemini_deadline", datetime.now(post.JST) - timedelta(seconds=1)), \
              patch.object(post, "_urlopen_with_deadline") as call:
