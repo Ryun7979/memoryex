@@ -42,11 +42,18 @@ if [ "$job" = check ]; then
   for v in TELEGRAM_TOKEN TELEGRAM_CHAT_ID GEMINI_API_KEY JUGEM_USER JUGEM_PASS GIST_ID GIST_TOKEN; do
     if [ -z "${!v:-}" ]; then echo "NG  $v が未設定"; ok=0; else echo "OK  $v"; fi
   done
-  python --version
+  for c in python git flock crond curl; do
+    if command -v "$c" >/dev/null; then echo "OK  $c"; else echo "NG  $c が未インストール（pkg install -y python git cronie util-linux curl）"; ok=0; fi
+  done
   code=$(curl -s -o /dev/null -w '%{http_code}' -A 'Mozilla/5.0' https://jugem.jp/login)
   echo "JUGEM ログインページ: HTTP $code（200 なら接続できています）"
   [ "$code" = 200 ] || ok=0
-  [ -n "${GEMINI_API_KEY:-}" ] && (cd "$repo" && python check_model.py)
+  if [ -n "${GEMINI_API_KEY:-}" ] && command -v python >/dev/null; then
+    models=$(cd "$repo" && python check_model.py 2>&1)
+    echo "$models"
+    # 1つも使えなければ API キーの誤り（400 は無効なキー）
+    echo "$models" | grep -q '^OK' || { echo "NG  Gemini を使えません（GEMINI_API_KEY を確認）"; ok=0; }
+  fi
   crontab -l >/dev/null 2>&1 && echo "OK  定期実行（crontab）設定済み" || echo "--  定期実行（crontab）は未設定"
   [ "$ok" = 1 ] && echo "確認完了" || { echo "要確認の項目があります"; exit 1; }
   exit 0
