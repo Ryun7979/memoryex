@@ -1,0 +1,10 @@
+# memoryex の定期実行（crontab ~/memoryex/tablet/crontab で登録）
+# 端末の時刻設定にかかわらず日本時間で動かす
+CRON_TZ=Asia/Tokyo
+
+# 日次記事: 前日分を投稿し、記事のない日（直近13日）も補う
+30 1 * * * $HOME/memoryex/tablet/run.sh post
+# 月間まとめ: 毎月1〜4日（monthly.py が投稿する日・時間帯を判断する）
+23 12,15,18 1-4 * * $HOME/memoryex/tablet/run.sh monthly
+# 年間まとめ: 1月8〜11日
+23 12,15,18 8-11 1 * $HOME/memoryex/tablet/run.sh yearly

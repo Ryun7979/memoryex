@@ -1,9 +1,8 @@
 name: Monthly Summary Post
 
 on:
-  schedule:
-    # 毎月1〜4日の 12:23 / 15:23 / 18:23 JST。投稿は月1回だけ（monthly.py が判断する）
-    - cron: "23 3,6,9 1-4 * *"
+  # 定期実行は停止中（JUGEM が Actions を拒否するため、タブレットから投稿。tablet/README.md）。
+  # 戻すとき: cron "23 3,6,9 1-4 * *"  毎月1〜4日の 12:23 / 15:23 / 18:23 JST。投稿は月1回だけ（monthly.py が判断する）
   workflow_dispatch:
     inputs:
       retry_unknown:

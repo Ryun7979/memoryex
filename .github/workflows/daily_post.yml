@@ -1,10 +1,9 @@
 name: Daily Blog Post
 
 on:
-  schedule:
-    # 日付が変わった後に前日分を投稿する（00:17 JST）。
-    # 毎時0分は GitHub 側の混雑で大幅に遅延しやすいため端数の分にしている
-    - cron: "17 15 * * *"
+  # 定期実行は停止中。JUGEM が GitHub Actions からのアクセスを 403 で拒否するようになったため
+  # （2026-12-19 ごろから）、投稿は Android タブレットから行う（tablet/README.md）。
+  # 拒否が解除されたら schedule を戻す: cron "17 15 * * *"（00:17 JST）
   workflow_dispatch:        # GitHub UI から手動実行も可能
     inputs:
       target_date:
