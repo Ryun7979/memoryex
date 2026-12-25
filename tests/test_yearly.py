@@ -464,7 +464,16 @@ class WorkflowTest(unittest.TestCase):
                          (self.group("daily_post.yml"), self.group("collect.yml")))
         # 同じグループの待機中の実行まで待つと、互いに進めなくなる
         self.assertEqual(monthly.WATCHED_WORKFLOWS, ("daily_post.yml", "collect.yml"))
-        self.assertIn('cron: "23 3,6,9 8-11 1 *"', self.read("yearly_post.yml"))
+
+    def test_scheduled_only_on_tablet(self):
+        # 投稿はタブレットから行う。Actions の定期実行も動くと二重に走る
+        for name in ("daily_post.yml", "monthly_post.yml", "yearly_post.yml"):
+            with self.subTest(name):
+                self.assertNotRegex(self.read(name), r"(?m)^\s*(schedule:|- cron:)")
+        with open(os.path.join(ROOT, "tablet", "crontab"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertIn("CRON_TZ=Asia/Tokyo", lines)
+        self.assertIn("23 12,15,18 8-11 1 * $HOME/memoryex/tablet/run.sh yearly", lines)
 
 
 if __name__ == "__main__":
