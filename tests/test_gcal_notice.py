@@ -123,7 +123,7 @@ class GcalNoticeTest(unittest.TestCase):
                 self.assertEqual(self.names(order), ["post_to_jugem", "notify"])
                 order.notify.assert_called_once_with(
                     "記事は投稿済みですが、2026-11-28 のカレンダーの予定を全部または一部取得できませんでした。"
-                    "原因は Actions のログを確認してください")
+                    "原因は実行ログを確認してください")
 
     def test_一部の失敗でも取得できた予定は使う(self):
         self.run_post(*failures()["一部"])
@@ -135,6 +135,27 @@ class GcalNoticeTest(unittest.TestCase):
 
     def test_認証情報がなければ通知しない(self):
         self.assertEqual(self.names(self.run_post(creds="")), ["post_to_jugem"])
+
+    def test_設定が空の項目は投稿通知に添える(self):
+        cases = [
+            ("", "", "カレンダーの予定、健康データ"),
+            ("x", "", "健康データ"),
+            ("", "x", "カレンダーの予定"),
+            ("x", "x", None),
+        ]
+        for gcal, health, want in cases:
+            with self.subTest(gcal=gcal, health=health), patch.multiple(
+                    post, GCAL_CLIENT_ID=gcal, GCAL_CLIENT_SECRET=gcal, GCAL_REFRESH_TOKEN=gcal,
+                    GHEALTH_CLIENT_ID=health, GHEALTH_CLIENT_SECRET=health,
+                    GHEALTH_REFRESH_TOKEN=health):
+                self.assertEqual(
+                    post.unset_note(),
+                    f"⚠️ 設定が空のため記事に載せていません: {want}" if want else "")
+
+    def test_投稿通知に注意書きが渡る(self):
+        sent = MagicMock()
+        self.run_post(creds="", notify_telegram=sent)
+        self.assertIn("カレンダーの予定", sent.call_args.kwargs["note"])
 
     def test_投稿に失敗したら通知しない(self):
         jugem = MagicMock(side_effect=RuntimeError("x"))

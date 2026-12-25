@@ -42,6 +42,11 @@ if [ "$job" = check ]; then
   for v in TELEGRAM_TOKEN TELEGRAM_CHAT_ID GEMINI_API_KEY JUGEM_USER JUGEM_PASS GIST_ID GIST_TOKEN; do
     if [ -z "${!v:-}" ]; then echo "NG  $v が未設定"; ok=0; else echo "OK  $v"; fi
   done
+  # 空でも投稿はできるが、その項目が記事から黙って抜けるので知らせる
+  unset_optional=0
+  for v in WEATHER_LOCATION GITHUB_USERNAME GCAL_CLIENT_ID GCAL_CLIENT_SECRET GCAL_REFRESH_TOKEN GHEALTH_REFRESH_TOKEN TMDB_API_KEY; do
+    if [ -z "${!v:-}" ]; then echo "--  $v が空（この項目に関わる内容は記事に載りません）"; unset_optional=1; else echo "OK  $v"; fi
+  done
   for c in python git flock crond curl; do
     if command -v "$c" >/dev/null; then echo "OK  $c"; else echo "NG  $c が未インストール（pkg install -y python git cronie util-linux curl）"; ok=0; fi
   done
@@ -55,6 +60,7 @@ if [ "$job" = check ]; then
     echo "$models" | grep -q '^OK' || { echo "NG  Gemini を使えません（GEMINI_API_KEY を確認）"; ok=0; }
   fi
   crontab -l >/dev/null 2>&1 && echo "OK  定期実行（crontab）設定済み" || echo "--  定期実行（crontab）は未設定"
+  [ "$unset_optional" = 0 ] || echo "注意: 空の任意項目があります（上の -- の行）。記事に載せたい場合は $env_file に値を入れてください"
   [ "$ok" = 1 ] && echo "確認完了" || { echo "要確認の項目があります"; exit 1; }
   exit 0
 fi

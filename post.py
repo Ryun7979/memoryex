@@ -1807,8 +1807,8 @@ def post_to_jugem(title: str, body: str, post_at=None, before_submit=None) -> st
     return find_posted_eid(f"新規 eid を検出できませんでした (URL={done_final})")
 
 
-def notify_telegram(title: str, body: str, blog_url: str) -> None:
-    """ブログ記事の内容を Telegram に通知する（HTML タグを平文変換）。"""
+def notify_telegram(title: str, body: str, blog_url: str, note: str = "") -> None:
+    """ブログ記事の内容を Telegram に通知する（HTML タグを平文変換）。note は末尾に添える。"""
     text = body
     text = re.sub(r'<li[^>]*>', '・', text, flags=re.IGNORECASE)
     text = re.sub(r'<br\s*/?>', '\n', text, flags=re.IGNORECASE)
@@ -1821,7 +1821,7 @@ def notify_telegram(title: str, body: str, blog_url: str) -> None:
     if len(text) > 3500:
         text = text[:3500] + "…（続きはブログで）"
 
-    message = f"📝 {title}\n\n{text}\n\n🔗 {blog_url}"
+    message = f"📝 {title}\n\n{text}\n\n🔗 {blog_url}" + (f"\n\n{note}" if note else "")
 
     payload = json.dumps({
         "chat_id": TELEGRAM_CHAT_ID,
@@ -1914,6 +1914,16 @@ def gcal_failed(stats: dict) -> bool:
             and "event_count" not in stats)
 
 
+def unset_note() -> str:
+    """設定が空のため記事に載らない項目を知らせる文。設定漏れに気づけるよう投稿通知に添える。"""
+    parts = []
+    if not all([GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN]):
+        parts.append("カレンダーの予定")
+    if not all([GHEALTH_CLIENT_ID, GHEALTH_CLIENT_SECRET, GHEALTH_REFRESH_TOKEN]):
+        parts.append("健康データ")
+    return f"⚠️ 設定が空のため記事に載せていません: {'、'.join(parts)}" if parts else ""
+
+
 def notify_gcal_failure(target_date, stats: dict) -> None:
     """カレンダーを読めなかったことを知らせる。
 
@@ -1924,7 +1934,7 @@ def notify_gcal_failure(target_date, stats: dict) -> None:
     try:
         notify_telegram_error(
             f"記事は投稿済みですが、{target_date} のカレンダーの予定を全部または一部取得できませんでした。"
-            "原因は Actions のログを確認してください")
+            "原因は実行ログを確認してください")
     except Exception as e:
         print(f"  [WARN] カレンダー取得失敗の通知に失敗: {type(e).__name__}")
 
@@ -2113,7 +2123,8 @@ def publish_day(run_target_date, before_submit=None) -> str:
 
     # 5. Telegram に通知
     print("\n📨 Telegram に通知中...")
-    notify_telegram(f"【補完】{target_date} {title}" if backfilling else title, body, blog_url)
+    notify_telegram(f"【補完】{target_date} {title}" if backfilling else title, body, blog_url,
+                    note=unset_note())
     print("✅  Telegram 通知完了")
     notify_gcal_failure(target_date, stats)
     return post_id
